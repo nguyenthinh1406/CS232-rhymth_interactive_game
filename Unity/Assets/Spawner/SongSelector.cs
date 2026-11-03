@@ -30,6 +30,12 @@ public class SongSelector : MonoBehaviour
 {
     [Header("Tham chiếu")]
     public RhythmConductor conductor;
+    [Tooltip("Để trống = tự tìm. Dùng cho nút 'Căn lại vị trí đứng'")]
+    public PlayerActionController player;
+    [Tooltip("Để trống = tự tìm. Dùng cho nút 'Hiệu chỉnh độ trễ'")]
+    public LatencyCalibrator calibrator;
+    [Tooltip("Để trống = tự tìm / tự thêm. Tự chạy ngầm phần nhận dạng tư thế khi mở game")]
+    public ActionServerLauncher launcher;
 
     [Header("Python (tách nhịp)")]
     [Tooltip("Python có cài librosa. Nên dùng python trong venv 3.11/3.12 đã tạo cho action_server.py")]
@@ -79,7 +85,7 @@ public class SongSelector : MonoBehaviour
     {
         // Không kéo tay cũng được: tự tìm RhythmConductor trên cùng object, rồi đến cả scene
         if (conductor == null) conductor = GetComponent<RhythmConductor>();
-        if (conductor == null) conductor = FindFirstObjectByType<RhythmConductor>();
+        if (conductor == null) conductor = FindAnyObjectByType<RhythmConductor>();
         if (conductor == null)
         {
             Debug.LogError("[SongSelector] Không tìm thấy RhythmConductor trong scene. Hãy Add Component 'RhythmConductor' vào GameObject GameManager.");
@@ -87,14 +93,68 @@ public class SongSelector : MonoBehaviour
             return;
         }
 
+        if (player == null) player = FindAnyObjectByType<PlayerActionController>();
+        if (calibrator == null) calibrator = FindAnyObjectByType<LatencyCalibrator>();
+        // Chưa gắn LatencyCalibrator vào scene -> tự thêm để nút "Hiệu chỉnh độ trễ" luôn dùng được
+        if (calibrator == null) calibrator = gameObject.AddComponent<LatencyCalibrator>();
+        // Tự chạy phần nhận dạng tư thế (không phải mở Python bằng tay nữa)
+        if (launcher == null) launcher = FindAnyObjectByType<ActionServerLauncher>();
+        if (launcher == null) launcher = gameObject.AddComponent<ActionServerLauncher>();
+
+        // Có màn chọn bài thì tắt chế độ tự sinh vật cản ngẫu nhiên (bản cũ vẫn sinh vật cản lúc đang ở menu)
+        if (conductor.spawner != null && conductor.spawner.autoSpawn)
+        {
+            conductor.spawner.autoSpawn = false;
+            Debug.Log("[SongSelector] Đã tắt autoSpawn của ObstacleSpawner (chỉ sinh vật cản theo bài nhạc).");
+        }
+        AutoDetectPaths();
+
         if (string.IsNullOrEmpty(songsFolder))
             songsFolder = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "Songs"));
-        Directory.CreateDirectory(songsFolder);
+        try { Directory.CreateDirectory(songsFolder); }
+        catch (Exception e) { Debug.LogWarning($"[SongSelector] Không tạo được thư mục nhạc: {e.Message}"); }
         RefreshSongs();
 
         // Nếu RhythmConductor sẽ tự chạy bài mẫu (đã kéo sẵn Music/Beatmap trong Inspector) thì bỏ qua màn chọn bài
         if (conductor.autoStart && conductor.music != null && conductor.beatmapJson != null)
             _state = State.Playing;
+    }
+
+    // Đường dẫn Python/script lưu trong scene là đường dẫn tuyệt đối của máy bạn -> sang máy khác (máy thầy cô,
+    // bạn cùng nhóm) sẽ hỏng. Nếu đường dẫn không tồn tại thì tự dò theo cấu trúc dự án:
+    //   <Project>/beatmap_generator.py  và  <Project>/venv_mediapipe/Scripts/python.exe
+    // (thư mục Unity nằm trong <Project>, Application.dataPath = <Project>/Unity/Assets khi chạy trong Editor)
+    void AutoDetectPaths()
+    {
+        pythonExe = (pythonExe ?? "").Trim().Trim('"');
+        scriptPath = (scriptPath ?? "").Trim().Trim('"');
+
+        string projectRoot;
+        try { projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "..")); }
+        catch { return; }
+
+        if (string.IsNullOrEmpty(scriptPath) || !File.Exists(scriptPath))
+        {
+            string cand = Path.Combine(projectRoot, "beatmap_generator.py");
+            if (File.Exists(cand))
+            {
+                scriptPath = cand;
+                Debug.Log($"[SongSelector] Tự dò được Script Path: {scriptPath}");
+            }
+        }
+
+        // "python" trơn (không có đường dẫn) hoặc đường dẫn không tồn tại -> ưu tiên python trong venv của dự án
+        bool bare = string.IsNullOrEmpty(pythonExe) || (pythonExe.IndexOf('\\') < 0 && pythonExe.IndexOf('/') < 0);
+        if (bare || !File.Exists(pythonExe))
+        {
+            string win = Path.Combine(projectRoot, "venv_mediapipe", "Scripts", "python.exe");
+            string nix = Path.Combine(projectRoot, "venv_mediapipe", "bin", "python");
+            if (File.Exists(win)) pythonExe = win;
+            else if (File.Exists(nix)) pythonExe = nix;
+            else if (string.IsNullOrEmpty(pythonExe)) pythonExe = "python";
+            if (!bare || File.Exists(win) || File.Exists(nix))
+                Debug.Log($"[SongSelector] Python dùng để tách nhịp: {pythonExe}");
+        }
     }
 
     void RefreshSongs()
@@ -133,9 +193,11 @@ public class SongSelector : MonoBehaviour
         string ext = Path.GetExtension(audioPath).ToLowerInvariant();
         if (Array.IndexOf(AllowedExt, ext) < 0) { Fail("Chỉ hỗ trợ file .wav, .mp3, .ogg"); return; }
 
-        if (string.IsNullOrEmpty(scriptPath) || !File.Exists(scriptPath))
+        // Bản build: GameTools.exe beatmap ... ; Editor: python (venv) beatmap_generator.py ...
+        string toolExe, toolPrefix, toolDir, toolError;
+        if (!GameTools.Resolve("beatmap", pythonExe, scriptPath, out toolExe, out toolPrefix, out toolDir, out toolError))
         {
-            Fail("Chưa đặt đúng 'Script Path' (đường dẫn tới beatmap_generator.py) trên SongSelector trong Inspector.");
+            Fail(toolError);
             return;
         }
 
@@ -150,11 +212,11 @@ public class SongSelector : MonoBehaviour
         while (_outLines.TryDequeue(out dummy)) { }
         lock (_errLock) { _errText.Length = 0; }
 
-        string args = $"-u \"{scriptPath}\" \"{audioPath}\" -o \"{_beatmapPath}\" --difficulty {DifficultyNames[_difficultyIndex]}";
+        string args = $"{toolPrefix} \"{audioPath}\" -o \"{_beatmapPath}\" --difficulty {DifficultyNames[_difficultyIndex]}";
 
         var psi = new ProcessStartInfo
         {
-            FileName = pythonExe,
+            FileName = toolExe,
             Arguments = args,
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -162,7 +224,7 @@ public class SongSelector : MonoBehaviour
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
-            WorkingDirectory = Path.GetDirectoryName(scriptPath),
+            WorkingDirectory = toolDir,
         };
         psi.EnvironmentVariables["PYTHONUTF8"] = "1";
         psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
@@ -183,14 +245,14 @@ public class SongSelector : MonoBehaviour
         catch (Exception ex)
         {
             _proc = null;
-            Fail($"Không chạy được Python ('{pythonExe}'): {ex.Message}\nKiểm tra lại ô 'Python Exe' trên SongSelector.");
+            Fail($"Không chạy được '{toolExe}': {ex.Message}\nKiểm tra GameTools (bản build) hoặc ô 'Python Exe' (Editor).");
             return;
         }
 
         _analysisStart = Time.realtimeSinceStartup;
         _stageText = "Khởi động Python...";
         _state = State.Analyzing;
-        Debug.Log($"[SongSelector] Phân tích: {pythonExe} {args}");
+        Debug.Log($"[SongSelector] Phân tích: {toolExe} {args}");
     }
 
     void Update()
@@ -350,6 +412,9 @@ public class SongSelector : MonoBehaviour
         if (!enabled) return;
         EnsureStyles();
 
+        // Đang hiệu chỉnh độ trễ: LatencyCalibrator tự vẽ giao diện của nó
+        if (calibrator != null && calibrator.IsActive) return;
+
         // Đang chơi: chỉ hiện nút nhỏ để chọn bài khác (và Chơi lại/Chọn bài khác khi hết bài)
         if (_state == State.Playing)
         {
@@ -358,7 +423,7 @@ public class SongSelector : MonoBehaviour
         }
 
         float w = Mathf.Min(760f, Screen.width - 40f);
-        float h = Mathf.Min(620f, Screen.height - 40f);
+        float h = Mathf.Min(740f, Screen.height - 40f);
         var rect = new Rect((Screen.width - w) / 2f, (Screen.height - h) / 2f, w, h);
 
         GUI.color = new Color(0f, 0f, 0f, 0.82f);
@@ -410,6 +475,28 @@ public class SongSelector : MonoBehaviour
         if (GUILayout.Button("Phân tích & chơi", _button, GUILayout.Width(190), GUILayout.Height(34)))
             BeginAnalysis(_typedPath);
         GUILayout.EndHorizontal();
+
+        GUILayout.Space(10);
+        GUILayout.BeginHorizontal();
+        if (player != null && GUILayout.Button("Căn lại vị trí đứng", _button, GUILayout.Height(34)))
+            player.Recalibrate();
+        if (calibrator != null && conductor.spawner != null &&
+            GUILayout.Button($"Hiệu chỉnh độ trễ ({conductor.spawner.judgeLatency * 1000f:F0} ms)", _button, GUILayout.Height(34)))
+            calibrator.Begin();
+        GUILayout.EndHorizontal();
+        if (player != null)
+            GUILayout.Label(player.IsCalibrated ? "Vị trí: đã căn mốc." : "Vị trí: đang căn mốc - đứng yên giữa khung hình.", _small);
+
+        if (launcher != null)
+        {
+            GUILayout.Space(6);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label($"Camera {launcher.cameraIndex}: {launcher.StatusLine}", _label, GUILayout.Width(260));
+            if (GUILayout.Button("Đổi camera", _button, GUILayout.Height(32))) launcher.NextCamera();
+            if (GUILayout.Button(launcher.showCameraWindow ? "Ẩn cửa sổ camera" : "Xem camera", _button, GUILayout.Height(32)))
+                launcher.ToggleCameraWindow();
+            GUILayout.EndHorizontal();
+        }
     }
 
     void DrawAnalyzing()
@@ -455,6 +542,8 @@ public class SongSelector : MonoBehaviour
         {
             if (GUI.Button(new Rect(Screen.width / 2f - 90f, 10f, 180f, 34f), "Chọn bài khác", _button))
                 BackToMenu();
+            if (player != null && GUI.Button(new Rect(Screen.width / 2f + 100f, 10f, 200f, 34f), "Căn lại vị trí", _button))
+                player.Recalibrate();
         }
     }
 

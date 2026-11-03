@@ -9,6 +9,7 @@
 //
 // Gắn vào 1 GameObject bất kỳ (ví dụ "GameManager"), kéo nhân vật vào ô Player.
 
+using System.Collections.Generic;
 using UnityEngine;
 
 public class ObstacleSpawner : MonoBehaviour
@@ -55,6 +56,14 @@ public class ObstacleSpawner : MonoBehaviour
     [Tooltip("Bù độ trễ webcam + xử lý ảnh (giây): chấm điểm muộn hơn thời điểm vật chạm một chút")]
     public float judgeLatency = 0.15f;
 
+    [Header("Cửa sổ chấm điểm kiểu osu (nhảy / đấm)")]
+    [Tooltip("Lệch tối đa (giây) so với thời điểm lý tưởng để được PERFECT")]
+    public float perfectWindow = 0.12f;
+    [Tooltip("Lệch tối đa (giây) để được GREAT; lệch hơn nữa (nhưng còn trong cửa sổ) là GOOD")]
+    public float greatWindow = 0.25f;
+    [Tooltip("Cho phép nhảy/đấm MUỘN hơn thời điểm lý tưởng tối đa bao nhiêu giây")]
+    public float lateWindow = 0.15f;
+
     [Header("Kích thước placeholder")]
     public float obstacleWidth = 3f;
     [Tooltip("Độ cao (từ chân người chơi) của thanh chắn phải cúi")]
@@ -68,6 +77,7 @@ public class ObstacleSpawner : MonoBehaviour
     private float _floorY;    // cao độ chân người chơi
     private float _timer;
     private bool _calibrated;
+    private readonly Dictionary<ObstacleType, Material> _matCache = new Dictionary<ObstacleType, Material>();
 
     // RhythmConductor chờ cờ này (nhân vật đã chạm đất, đã chốt mốc) rồi mới bắt đầu phát nhạc
     public bool IsCalibrated => _calibrated;
@@ -80,6 +90,10 @@ public class ObstacleSpawner : MonoBehaviour
             enabled = false;
             return;
         }
+
+        // Độ trễ đã hiệu chỉnh ở lần chạy trước (LatencyCalibrator lưu vào PlayerPrefs)
+        if (PlayerPrefs.HasKey(LatencyCalibrator.PrefKey))
+            judgeLatency = Mathf.Clamp(PlayerPrefs.GetFloat(LatencyCalibrator.PrefKey), 0f, 0.6f);
 
         CaptureOrigin(); // tạm thời; sẽ chốt lại chính xác khi nhân vật chạm đất lần đầu
         _timer = -firstSpawnDelay;
@@ -201,12 +215,32 @@ public class ObstacleSpawner : MonoBehaviour
         if (col != null) Destroy(col);
 
         var r = go.GetComponent<Renderer>();
-        Shader sh = Shader.Find("Universal Render Pipeline/Lit");
-        if (sh == null) sh = Shader.Find("Standard");
-        if (sh != null) r.material = new Material(sh);
-        r.material.color = color;
+        r.sharedMaterial = GetPlaceholderMaterial(type, color, r);
 
         return go;
+    }
+
+    // Mỗi loại dùng chung 1 Material (bản cũ tạo Material mới cho từng vật cản và không bao giờ huỷ).
+    // Shader.Find có thể trả về null trong bản build (shader bị loại khi build) -> dự phòng bằng
+    // chính Material mặc định của khối hộp vừa tạo, luôn đúng với pipeline đang dùng.
+    Material GetPlaceholderMaterial(ObstacleType type, Color color, Renderer source)
+    {
+        Material m;
+        if (_matCache.TryGetValue(type, out m) && m != null) return m;
+
+        Shader sh = Shader.Find("Universal Render Pipeline/Lit");
+        if (sh == null) sh = Shader.Find("Standard");
+        m = (sh != null) ? new Material(sh) : new Material(source.sharedMaterial);
+        m.color = color;
+        _matCache[type] = m;
+        return m;
+    }
+
+    void OnDestroy()
+    {
+        foreach (var kv in _matCache)
+            if (kv.Value != null) Destroy(kv.Value);
+        _matCache.Clear();
     }
 
     // ---------- Test thủ công: chuột phải vào component trong Inspector (lúc đang Play) ----------

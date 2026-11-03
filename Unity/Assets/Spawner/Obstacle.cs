@@ -5,13 +5,16 @@
 // theo deltaTime. "Bây giờ" là đồng hồ bài nhạc (RhythmConductor.SongTime) khi chơi theo nhạc,
 // hoặc Time.time khi ở chế độ tự sinh để test.
 //
-// Chấm điểm tại hitTime + judgeLatency (bù độ trễ webcam + xử lý ảnh, vì người chơi luôn
-// phản ứng chậm hơn thực tế một chút):
-//   Jump       -> đang trên không, hoặc vừa nhảy trong cửa sổ jumpWindow
-//   Crouch     -> đang cúi (hoặc vừa cúi trong crouchGrace giây)
-//   DodgeLeft  -> đứng lệch sang TRÁI so với tâm ít nhất dodgeThreshold mét
-//   DodgeRight -> đứng lệch sang PHẢI so với tâm ít nhất dodgeThreshold mét
-//   PunchWall  -> có cú đấm trong lúc tường đi vào tầm đấm (punchReach) -> tường vỡ
+// CHẤM ĐIỂM KIỂU OSU. Thời điểm lý tưởng T* = hitTime + judgeLatency (bù độ trễ webcam + xử lý ảnh,
+// đo bằng LatencyCalibrator). Động tác dứt khoát được chấm theo ĐỘ LỆCH thời gian so với T*:
+//   Jump       -> cú nhảy trong cửa sổ [T* - jumpWindow, T* + lateWindow]; hết cửa sổ mà vẫn đang
+//                 trên không (nhảy rất sớm) thì vẫn qua nhưng chỉ GOOD
+//   PunchWall  -> cú đấm trong cửa sổ [T* - (thời gian tường đi hết punchReach + punchLead), T* + lateWindow]
+//   |lệch| <= perfectWindow -> PERFECT, <= greatWindow -> GREAT, còn lại -> GOOD
+// Động tác trạng thái được chấm tại T*:
+//   Crouch     -> đang cúi: PERFECT; vừa đứng dậy trong crouchGrace giây: GOOD
+//   DodgeLeft/Right -> lệch đủ dodgeThreshold mét về đúng phía: GREAT; lệch dư thêm 0,2 m: PERFECT
+// Mỗi cú nhảy / cú đấm chỉ được tính cho 1 vật (bản cũ 1 cú đấm có thể "ăn" luôn bức tường kế tiếp).
 //
 // Không dùng vật lý/Collider. Script này do ObstacleSpawner tự gắn và khởi tạo (Init).
 
@@ -30,9 +33,11 @@ public class Obstacle : MonoBehaviour
     private float _centerX;               // X chính giữa (vị trí xuất phát của người chơi)
 
     private bool _judged;
-    private bool _punchZoneEntered;
-    private float _punchZoneEnterTime;
+    private float _idealReal;             // T* quy ra đồng hồ Time.time (đồng hồ ghi thời điểm sự kiện của người chơi)
     private Renderer[] _renderers;
+    private MaterialPropertyBlock _mpb;
+    private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+    private static readonly int ColorId = Shader.PropertyToID("_Color");
 
     public void Init(ObstacleType t, ObstacleSpawner spawner, PlayerActionController player,
                      RhythmConductor conductor, float hitTime, float judgeZ, float centerX, float speed)
@@ -62,28 +67,74 @@ public class Obstacle : MonoBehaviour
 
         if (!_judged)
         {
-            if (type == ObstacleType.PunchWall) UpdatePunchWall(timeToHit);
-            else if (timeToHit <= -_s.judgeLatency) JudgeInstant();
+            // Đồng hồ bài nhạc và Time.time chạy cùng tốc độ nên T* (theo Time.time) = bây giờ + thời gian còn lại tới T*
+            float toIdeal = timeToHit + _s.judgeLatency;
+            _idealReal = Time.time + toIdeal;
+
+            switch (type)
+            {
+                case ObstacleType.Jump:      UpdateJump(toIdeal); break;
+                case ObstacleType.PunchWall: UpdatePunchWall(toIdeal); break;
+                default: if (toIdeal <= 0f) JudgeState(); break;
+            }
         }
 
         // Dọn dẹp khi đã trôi qua sau lưng người chơi
         if (transform.position.z < _judgeZ - 6f) Destroy(gameObject);
     }
 
-    // ---------- Các loại chấm tại thời điểm vật tới người chơi ----------
-    void JudgeInstant()
+    // ---------- Nhảy: theo thời điểm cú nhảy ----------
+    void UpdateJump(float toIdeal)
     {
-        _judged = true;
-        bool success = false;
+        float tj = _player.LastJumpTime;
+        if (tj > _player.ConsumedJumpTime &&
+            tj >= _idealReal - _s.jumpWindow && tj <= _idealReal + _s.lateWindow)
+        {
+            _player.ConsumedJumpTime = tj;
+            float err = tj - _idealReal;
+            Finish(GradeTiming(err), err, null);
+            return;
+        }
+
+        if (toIdeal <= -_s.lateWindow)
+        {
+            // Nhảy sớm hơn cửa sổ nhưng vẫn đang trên không -> vẫn qua được
+            if (!_player.IsGrounded) Finish(HitGrade.Good, float.NaN, "nhảy quá sớm");
+            else Finish(HitGrade.Miss, float.NaN, "không thấy nhảy");
+        }
+    }
+
+    // ---------- Tường: theo thời điểm cú đấm ----------
+    void UpdatePunchWall(float toIdeal)
+    {
+        // Cửa sổ sớm = thời gian tường đi hết tầm đấm (theo TỐC ĐỘ GỐC để công bằng) + punchLead
+        float early = _s.punchReach / Mathf.Max(_s.speed, 0.01f) + _s.punchLead;
+        float tp = _player.LastPunchTime;
+        if (tp > _player.ConsumedPunchTime &&
+            tp >= _idealReal - early && tp <= _idealReal + _s.lateWindow)
+        {
+            _player.ConsumedPunchTime = tp;
+            float err = tp - _idealReal;
+            Finish(GradeTiming(err), err, null);
+            return;
+        }
+
+        if (toIdeal <= -_s.lateWindow)
+            Finish(HitGrade.Miss, float.NaN, "không thấy đấm");
+    }
+
+    // ---------- Cúi / né: theo trạng thái tại T* ----------
+    void JudgeState()
+    {
+        HitGrade g = HitGrade.Miss;
+        string why = null;
 
         switch (type)
         {
-            case ObstacleType.Jump:
-                success = !_player.IsGrounded || (Time.time - _player.LastJumpTime) <= _s.jumpWindow;
-                break;
-
             case ObstacleType.Crouch:
-                success = _player.IsCrouching || (Time.time - _player.LastCrouchTime) <= _s.crouchGrace;
+                if (_player.IsCrouching) g = HitGrade.Perfect;
+                else if (Time.time - _player.LastCrouchTime <= _s.crouchGrace) g = HitGrade.Good;
+                else why = "chưa cúi";
                 break;
 
             case ObstacleType.DodgeLeft:
@@ -92,61 +143,55 @@ public class Obstacle : MonoBehaviour
                 float offset = _player.transform.position.x - _centerX;   // dương = lệch sang +X
                 bool wantLeft = (type == ObstacleType.DodgeLeft);
                 if (_s.invertLeftRight) wantLeft = !wantLeft;              // +X có thể là "trái" tuỳ hướng camera
-                success = wantLeft ? offset <= -_s.dodgeThreshold : offset >= _s.dodgeThreshold;
+                float signed = wantLeft ? -offset : offset;                // dương = lệch về đúng phía cần né
+                if (signed >= _s.dodgeThreshold + 0.2f) g = HitGrade.Perfect;
+                else if (signed >= _s.dodgeThreshold) g = HitGrade.Great;
+                else why = $"lệch {signed:+0.00;-0.00} m, cần {_s.dodgeThreshold:F2} m";
                 break;
             }
         }
 
-        Finish(success);
+        Finish(g, float.NaN, why);
     }
 
-    // Tường: có "tầm đấm" - đi vào tầm mà có cú đấm thì vỡ ngay; trôi qua mà không đấm thì trúng.
-    void UpdatePunchWall(float timeToHit)
+    HitGrade GradeTiming(float err)
     {
-        // Tầm đấm tính theo TỐC ĐỘ GỐC (không theo speed riêng của vật) để cửa sổ thời gian để đấm luôn công bằng
-        float reachTime = _s.punchReach / Mathf.Max(_s.speed, 0.01f);
-
-        if (!_punchZoneEntered && timeToHit <= reachTime)
-        {
-            _punchZoneEntered = true;
-            _punchZoneEnterTime = Time.time;
-        }
-
-        if (_punchZoneEntered)
-        {
-            // Chấp nhận cú đấm xảy ra ngay trước khi tường vào tầm (punchLead giây) để bớt khắt khe
-            if (_player.LastPunchTime >= _punchZoneEnterTime - _s.punchLead)
-            {
-                _judged = true;
-                Finish(true);
-                return;
-            }
-        }
-
-        if (timeToHit <= -_s.judgeLatency)
-        {
-            _judged = true;
-            Finish(false);
-        }
+        float a = Mathf.Abs(err);
+        if (a <= _s.perfectWindow) return HitGrade.Perfect;
+        if (a <= _s.greatWindow) return HitGrade.Great;
+        return HitGrade.Good;
     }
 
     // ---------- Kết quả ----------
-    void Finish(bool success)
+    void Finish(HitGrade grade, float timingError, string reason)
     {
-        if (ScoreManager.Instance != null) ScoreManager.Instance.Report(success, type);
-        Debug.Log($"[Obstacle] {type}: {(success ? "NÉ ĐƯỢC" : "BỊ TRÚNG")}");
+        _judged = true;
+        bool success = grade != HitGrade.Miss;
+        if (ScoreManager.Instance != null) ScoreManager.Instance.Report(type, grade, timingError, reason);
+        Debug.Log($"[Obstacle] {type}: {grade}" +
+                  (float.IsNaN(timingError) ? "" : $" ({timingError * 1000f:+0;-0} ms)") +
+                  (reason != null ? $" - {reason}" : ""));
 
-        Tint(success ? new Color(0.2f, 1f, 0.3f) : new Color(1f, 0.15f, 0.15f));
+        Tint(ScoreManager.GradeColor(grade));
 
         // Tường vỡ thì biến mất luôn; vật khác cứ trôi qua rồi bị dọn ở Update()
         if (type == ObstacleType.PunchWall && success)
             Destroy(gameObject, 0.1f);
     }
 
+    // Đổi màu bằng MaterialPropertyBlock: không tạo thêm bản sao Material cho mỗi vật cản.
+    // Đặt cả _BaseColor (URP/Lit) lẫn _Color (Standard) nên chạy được với cả 2 pipeline.
     void Tint(Color c)
     {
         if (_renderers == null) return;
+        if (_mpb == null) _mpb = new MaterialPropertyBlock();
         foreach (var r in _renderers)
-            if (r != null) r.material.color = c;
+        {
+            if (r == null) continue;
+            r.GetPropertyBlock(_mpb);
+            _mpb.SetColor(BaseColorId, c);
+            _mpb.SetColor(ColorId, c);
+            r.SetPropertyBlock(_mpb);
+        }
     }
 }

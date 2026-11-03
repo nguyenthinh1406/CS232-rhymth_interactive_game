@@ -18,6 +18,8 @@ public struct ActionPacket
     public float[] kpts;      // 12 khớp x [x, y, z, visibility] = 48 số (mét, gốc ở giữa hông - MediaPipe world landmarks)
     public float move_dx;     // mét, độ dịch ngang THỰC trong frame này (dương = sang phải theo ảnh camera)
     public float move_dz;     // mét, độ dịch sâu THỰC trong frame này (dương = lại gần camera)
+    public float pos_x;       // mét, vị trí ngang TUYỆT ĐỐI so với trục camera (dương = bên phải ảnh); chỉ hợp lệ khi có kpts
+    public float pos_z;       // khoảng cách tương đối tới camera (lớn = xa); chỉ dùng hiệu so với mốc căn
     public bool crouch;       // trạng thái liên tục: đang cúi hay không
     public string[] events;   // sự kiện rời rạc trong frame này: "jump" | "punch" | "kick" (thường rỗng)
 }
@@ -30,6 +32,10 @@ public class UdpActionReceiver : MonoBehaviour
     [Header("Trạng thái (chỉ đọc)")]
     public double lastPacketTime;
     public bool hasPose;
+
+    // Số giây (thời gian thực) kể từ gói tin gần nhất - ActionServerLauncher dùng để biết camera đã chạy chưa
+    public float SecondsSinceLastPacket { get { return Time.realtimeSinceStartup - _lastReceiveRealtime; } }
+    private float _lastReceiveRealtime = -999f;
 
     // Sự kiện: PoseRetargeter đăng ký nghe khi có gói tin mới
     public event Action<ActionPacket> OnActionReceived;
@@ -77,6 +83,10 @@ public class UdpActionReceiver : MonoBehaviour
                 string json = System.Text.Encoding.UTF8.GetString(data);
                 ActionPacket packet = JsonUtility.FromJson<ActionPacket>(json);
                 _queue.Enqueue(packet);
+
+                // Main thread bị đứng (breakpoint, load nặng) thì hàng đợi phình mãi và sau đó phát lại cả đống
+                // gói cũ -> nhân vật "chạy bù" giật cục. Chỉ giữ ~4 giây gần nhất.
+                while (_queue.Count > 256) _queue.TryDequeue(out _);
             }
             catch (SocketException)
             {
@@ -96,6 +106,7 @@ public class UdpActionReceiver : MonoBehaviour
         while (_queue.TryDequeue(out ActionPacket packet))
         {
             lastPacketTime = packet.ts;
+            _lastReceiveRealtime = Time.realtimeSinceStartup;
             hasPose = packet.kpts != null && packet.kpts.Length > 0;
             OnActionReceived?.Invoke(packet);
         }

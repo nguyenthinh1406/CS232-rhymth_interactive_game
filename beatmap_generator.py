@@ -72,9 +72,9 @@ def percentile_rank(x):
     return np.argsort(np.argsort(x)) / (len(x) - 1)
 
 
-def bass_onset(y, hop, sr, n_fft=2048, cutoff_hz=150.0):
-    """Độ tăng đột ngột năng lượng dải bass (<150 Hz) theo thời gian - dấu hiệu của tiếng trống bass."""
-    S = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop))
+def bass_onset(S, sr, n_fft=2048, cutoff_hz=150.0):
+    """Độ tăng đột ngột năng lượng dải bass (<150 Hz) theo thời gian - dấu hiệu của tiếng trống bass.
+    S: phổ biên độ |STFT| đã tính sẵn (dùng chung với onset/centroid, không tính lại)."""
     freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
     low = S[freqs < cutoff_hz].sum(axis=0)
     return np.maximum(0.0, np.diff(low, prepend=low[0]))
@@ -126,14 +126,20 @@ def analyze(path, hop=256, sr=22050):
     duration = len(y) / sr
 
     stage("Dò nhịp (onset + beat tracking)")
-    onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+    # Tính STFT ĐÚNG 1 LẦN rồi dùng chung cho onset, bass và centroid (bản cũ tính 3 lần với cùng tham số).
+    # Kết quả giống hệt bản cũ (đã kiểm tra sai khác = 0), chỉ nhanh hơn.
+    n_fft = 2048
+    S = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop))
+    mel = librosa.feature.melspectrogram(S=S ** 2, sr=sr, n_fft=n_fft)
+    onset_env = librosa.onset.onset_strength(S=librosa.power_to_db(mel), sr=sr, hop_length=hop)
+    mfcc = librosa.feature.mfcc(S=librosa.power_to_db(mel), n_mfcc=13)   # đặc trưng âm sắc để phân đoạn bài
     # trim=False: không cắt các beat đầu/cuối bài có onset yếu (intro nhẹ vẫn cần có nhịp để chơi)
     tempo, beat_frames = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=hop, trim=False)
     bpm = float(np.atleast_1d(tempo)[0])
     beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
 
     stage("Chọn pha và canh beat theo năng lượng bass")
-    bass_env = bass_onset(y, hop, sr)
+    bass_env = bass_onset(S, sr, n_fft)
     beat_times = align_beats(beat_times, bass_env, hop, sr, duration)
     beat_frames = librosa.time_to_frames(beat_times, sr=sr, hop_length=hop)
     if len(beat_times) >= 2:
@@ -141,7 +147,7 @@ def analyze(path, hop=256, sr=22050):
 
     stage("Trích đặc trưng âm thanh (năng lượng, độ chói)")
     rms = librosa.feature.rms(y=y, hop_length=hop)[0]
-    centroid = librosa.feature.spectral_centroid(y=y, sr=sr, hop_length=hop)[0]
+    centroid = librosa.feature.spectral_centroid(S=S, sr=sr)[0]
 
     # Giá trị đặc trưng quanh mỗi beat (trung bình cửa sổ +-3 frame ~ 35ms mỗi bên)
     def around(feature, frame, w=3):
@@ -151,7 +157,14 @@ def analyze(path, hop=256, sr=22050):
     beat_rms = np.array([around(rms, f) for f in beat_frames])
     beat_centroid = np.array([around(centroid, f) for f in beat_frames])
 
+    del S, mel  # giải phóng sớm (phổ của bài dài có thể vài trăm MB)
+    # Onset (mọi tiếng "đập" nghe được, kể cả giữa 2 beat) - để canh nốt lệch nhịp vào đúng tiếng
+    on_frames = librosa.onset.onset_detect(onset_envelope=onset_env, sr=sr, hop_length=hop, backtrack=False)
+    onset_times = librosa.frames_to_time(on_frames, sr=sr, hop_length=hop)
+    onset_strength = onset_env[on_frames] / (float(onset_env.max()) + 1e-9) if len(on_frames) else np.zeros(0)
+
     return {
+        "mfcc": mfcc, "onset_times": onset_times, "onset_strength": onset_strength,
         "y": y, "sr": sr, "hop": hop, "duration": duration, "bpm": bpm,
         "onset_env": onset_env, "beat_frames": beat_frames, "beat_times": beat_times,
         "rms": rms, "centroid": centroid, "bass_env": bass_env,   # đặc trưng liên tục theo frame
@@ -316,8 +329,340 @@ def assign_types(times, a, rng):
     return history, loud, bright
 
 
-def build_obstacles(a, difficulty, first_time, end_margin, seed=0, pace=1.0):
+
+
+# =====================================================================================
+#  SINH BEATMAP KIỂU "OSU": pattern theo đoạn bài, nhịp điệu bám onset, có nghỉ / drop
+# =====================================================================================
+# Ý tưởng (khác bản cũ chỉ chọn "beat nào có vật" theo khoảng cách co giãn rồi gán loại gần như độc lập):
+#   1. Chia bài thành các ĐOẠN (verse/chorus/...) bằng phân đoạn theo âm sắc (MFCC) và gom các đoạn nghe giống
+#      nhau cùng "nhãn" -> các đoạn cùng nhãn dùng chung bộ mẫu chuyển động và nhịp điệu (điệp khúc có "riff" riêng).
+#   2. Chia theo ô nhịp (4 beat, pha ô nhịp dò từ năng lượng bass). Mỗi ô nhịp chọn 1 MẪU NHỊP ĐIỆU (vị trí các
+#      vật trong ô, gồm cả nốt lệch nửa nhịp) có số vật bám theo cường độ nhạc, ưu tiên mẫu trùng các onset thật,
+#      rồi canh từng vật vào onset gần nhất.
+#   3. Loại vật cản lấy từ các MOTIF (zigzag, pogo, limbo, jab, combo...) chạy xuyên các ô nhịp, đoạn nào dùng
+#      motif nào, có biến tấu nhỏ. Cú nhấn mạnh (bass mạnh ở đầu ô nhịp, đoạn "drop") -> tường đấm.
+#   4. Có "nhịp nghỉ" trước đoạn cao trào hơn và cú drop ngay đầu đoạn đó, như màn break trong osu.
+#   5. Mọi cặp vật liên tiếp phải đủ thời gian để người chơi đổi động tác (bảng min_gap theo từng cặp loại).
+DIFFICULTY2 = {
+    #          nhân khoảng cách tối thiểu | sàn tuyệt đối (s) | nốt lệch nửa nhịp | số vật tối đa/ô nhịp | biến tấu | tỉ lệ tường tối đa
+    "easy":   dict(gap=1.35, floor=0.90, eighth=False, max_level=2, mutate=0.08, punch=0.18),
+    "normal": dict(gap=1.00, floor=0.55, eighth=True,  max_level=3, mutate=0.12, punch=0.22),
+    "hard":   dict(gap=0.80, floor=0.42, eighth=True,  max_level=5, mutate=0.15, punch=0.25),
+}
+
+# Mẫu nhịp điệu trong 1 ô nhịp 4 beat (vị trí tính bằng beat; x.5 = nốt lệch nửa nhịp)
+RHYTHMS = {
+    0: [[]],
+    1: [[0], [2], [1], [3], [0.5]],
+    2: [[0, 2], [0, 1.5], [0, 2.5], [1, 3], [0, 3], [1, 2.5], [0.5, 2], [0, 1]],
+    3: [[0, 1, 2], [0, 1.5, 3], [0, 2, 3], [0, 1, 3], [0, 1.5, 2.5], [0.5, 2, 3]],
+    4: [[0, 1, 2, 3], [0, 0.5, 2, 3], [0, 1, 2, 2.5], [0, 1.5, 2, 3.5], [0, 1, 1.5, 3]],
+    5: [[0, 0.5, 1, 2, 3], [0, 1, 2, 2.5, 3], [0, 0.5, 1, 1.5, 3]],
+}
+
+# Motif: chuỗi loại vật cản chạy tuần tự. energy = độ hợp với đoạn nhạc êm(0)/vừa(1)/dồn dập(2)
+MOTIFS = {
+    "sway":      (["DodgeLeft", "DodgeLeft", "DodgeRight", "DodgeRight"], (0, 1)),
+    "limbo":     (["Crouch", "Crouch", "DodgeLeft", "Jump"], (0, 1)),
+    "hop":       (["Jump", "Jump", "Jump", "Crouch"], (0, 1)),
+    "stairs":    (["Crouch", "DodgeLeft", "Jump", "DodgeRight"], (0, 1, 2)),
+    "zigzag":    (["DodgeLeft", "DodgeRight", "DodgeLeft", "DodgeRight"], (1, 2)),
+    "pogo":      (["Jump", "Crouch", "Jump", "Crouch"], (1, 2)),
+    "mirror":    (["DodgeLeft", "Jump", "DodgeRight", "Jump"], (1, 2)),
+    "weave":     (["DodgeLeft", "Crouch", "DodgeRight", "Crouch"], (1, 2)),
+    "jab":       (["PunchWall", "PunchWall", "Jump"], (2,)),
+    "combo_a":   (["PunchWall", "Jump", "Crouch", "DodgeLeft"], (1, 2)),
+    "combo_b":   (["DodgeRight", "Jump", "PunchWall", "Crouch"], (1, 2)),
+    "heavy":     (["PunchWall", "Crouch", "DodgeRight", "PunchWall"], (2,)),
+}
+
+
+def _base_gap(a, b):
+    """Thời gian tối thiểu (s, mức Vừa) để người chơi hoàn thành động tác a rồi làm tiếp động tác b."""
+    if a == b:
+        return {"Jump": 0.80, "Crouch": 0.55, "DodgeLeft": 0.55, "DodgeRight": 0.55, "PunchWall": 0.50}[a]
+    dodge = ("DodgeLeft", "DodgeRight")
+    if a in dodge and b in dodge:
+        return 0.95                       # đổi bên: phải bước ~1 m
+    if {a, b} == {"Jump", "Crouch"}:
+        return 0.90                       # tiếp đất / đứng dậy
+    if "Jump" in (a, b):
+        return 0.70
+    return 0.65
+
+
+def min_gap(a, b, cfg, pace):
+    return max(cfg["floor"], _base_gap(a, b) * cfg["gap"] / max(pace, 0.3) ** 0.5)
+
+
+def estimate_bar_phase(a, beats_per_bar=4):
+    """Beat nào là beat 1 của ô nhịp: pha có bass + onset mạnh nhất, lấy trung bình theo từng pha."""
+    bt = a["beat_times"]
+    if len(bt) < 2 * beats_per_bar:
+        return 0
+    bass = np.array([window_stat(a["bass_env"], t, a, 0.04, 0.04, np.max) for t in bt])
+    ons = np.array([window_stat(a["onset_env"], t, a, 0.04, 0.04, np.max) for t in bt])
+    score = 0.6 * percentile_rank(bass) + 0.4 * percentile_rank(ons)
+    sums = [float(score[p::beats_per_bar].mean()) for p in range(beats_per_bar)]
+    return int(np.argmax(sums))
+
+
+def find_sections(a, label_thresh=0.6):
+    """
+    Phân đoạn bài theo âm sắc. Trả về (seg_id theo beat, nhãn theo beat). Các đoạn nghe giống nhau
+    (khoảng cách đặc trưng trung bình nhỏ) nhận cùng nhãn.
+    """
+    n = len(a["beat_frames"])
+    seg = np.zeros(n, dtype=int)
+    lab = np.zeros(n, dtype=int)
+    k = int(np.clip(round(a["duration"] / 20.0), 1, 8))
+    if n < 16 or k < 2 or a.get("mfcc") is None:
+        return seg, lab
+    try:
+        feat = librosa.util.sync(a["mfcc"], a["beat_frames"], aggregate=np.mean)[:, 1:n + 1]
+        if feat.shape[1] != n:
+            return seg, lab
+        feat = (feat - feat.mean(axis=1, keepdims=True)) / (feat.std(axis=1, keepdims=True) + 1e-9)
+        bounds = np.asarray(librosa.segment.agglomerative(feat, k))
+        bounds = np.unique(np.concatenate([[0], bounds]))
+    except Exception:
+        return seg, lab
+    seg = np.searchsorted(bounds, np.arange(n), side="right") - 1
+    means, labels = [], []
+    for s in range(len(bounds)):
+        m = feat[:, seg == s].mean(axis=1) if np.any(seg == s) else np.zeros(feat.shape[0])
+        found = None
+        for j, mj in enumerate(means):
+            if np.linalg.norm(m - mj) / np.sqrt(len(m)) < label_thresh:
+                found = labels[j]
+                break
+        means.append(m)
+        labels.append(found if found is not None else (max(labels) + 1 if labels else 0))
+    lab = np.array([labels[s] for s in seg])
+    return seg, lab
+
+
+def beat_pos_time(bt, pos):
+    """Đổi vị trí beat (số thực) sang giây, nội suy giữa các beat (ngoại suy ở cuối)."""
+    n = len(bt)
+    i = int(np.floor(pos))
+    if i >= n - 1:
+        return float(bt[-1] + (pos - (n - 1)) * (bt[-1] - bt[-2]))
+    return float(bt[i] + (pos - i) * (bt[i + 1] - bt[i]))
+
+
+def build_patterns(a, difficulty, first_time, end_margin, seed, pace):
+    cfg = DIFFICULTY2[difficulty]
+    gmin, gmax, _ = DIFFICULTY[difficulty]
+    bt = a["beat_times"]
+    n = len(bt)
+    inten = a["intensity"]
+    bar_len = 4
+    phase = estimate_bar_phase(a, bar_len)
+    seg, lab = find_sections(a)
+    a["sections"] = seg
+    a["section_labels"] = lab
+
+    # Lớp cường độ của từng đoạn: êm(0) / vừa(1) / dồn dập(2) so với cả bài
+    q_lo, q_hi = np.percentile(inten, [35, 65])
+    seg_cls = {}
+    for s in np.unique(seg):
+        m = float(np.mean(inten[seg == s]))
+        seg_cls[int(s)] = 0 if m < q_lo else (2 if m > q_hi else 1)
+
+    # Motif cho từng NHÃN đoạn (cùng nhãn -> cùng bộ motif, theo hạt giống cố định)
+    label_motifs = {}
+    for L in np.unique(lab):
+        L = int(L)
+        cls = seg_cls[int(seg[np.argmax(lab == L)])]
+        pool = [name for name, (_, en) in MOTIFS.items() if cls in en]
+        r = np.random.default_rng([seed, L, 11])
+        r.shuffle(pool)
+        label_motifs[L] = pool[:3]
+
+    ps95 = float(np.percentile(a["onset_env"], 95)) + 1e-9
+    ons_t = a["onset_times"]
+    ons_s = a["onset_strength"]
+
+    def strength(t):
+        return min(1.3, window_stat(a["onset_env"], t, a, 0.06, 0.06, np.max) / ps95)
+
+    def snap(t, period):
+        """Canh vào onset đủ mạnh gần nhất (trong ±min(90 ms, 25% beat))."""
+        if len(ons_t) == 0:
+            return t
+        win = min(0.09, 0.25 * period)
+        j = int(np.searchsorted(ons_t, t))
+        best, bd = t, win
+        for c in (j - 1, j):
+            if 0 <= c < len(ons_t) and ons_s[c] >= 0.2 and abs(ons_t[c] - t) <= bd:
+                best, bd = float(ons_t[c]), abs(ons_t[c] - t)
+        return best
+
+    # ---------- Bước 1: thời điểm các vật theo từng ô nhịp ----------
+    raw = []                        # dict(t, bar_pos, drop, sec, label)
+    prev_tpl, prev_sec, bar_in_sec = None, -1, 0
+    b0 = phase
+    bar_starts = []
+    while b0 + bar_len <= n:
+        bar_starts.append(b0)
+        b0 += bar_len
+
+    for bi, b0 in enumerate(bar_starts):
+        s = int(seg[b0]); L = int(lab[b0])
+        if s != prev_sec:
+            bar_in_sec, prev_tpl = 0, None
+        is_section_start = (s != prev_sec) and prev_sec != -1
+        drop = is_section_start and seg_cls[s] > seg_cls.get(prev_sec, 0)
+        prev_sec = s
+        t_bar = float(bt[b0])
+        nxt = bar_starts[bi + 1] if bi + 1 < len(bar_starts) else None
+        buildup = nxt is not None and int(seg[nxt]) != s and seg_cls.get(int(seg[nxt]), 0) > seg_cls[s]
+        cur_bar = bar_in_sec
+        bar_in_sec += 1
+
+        if t_bar < first_time - 0.5 * (bt[min(b0 + 1, n - 1)] - bt[b0]) or t_bar > a["duration"] - end_margin:
+            continue
+
+        bar_dur = float(bt[min(b0 + bar_len, n - 1)] - bt[b0])
+        period = bar_dur / bar_len
+        i_bar = float(np.mean(inten[b0:b0 + bar_len]))
+        gap_i = gmax - (gmax - gmin) * i_bar
+        target = max(0.0, bar_dur / gap_i * pace)           # số vật mong muốn trong ô nhịp này
+
+        rng = np.random.default_rng([seed, L, cur_bar % 4, 7])   # cùng nhãn đoạn + cùng vị trí -> cùng "riff"
+        last_t = raw[-1]["t"] if raw else -1e9
+
+        if buildup and rng.random() < 0.6:
+            continue                                            # nghỉ trước cú drop
+
+        weights, cands = [], []
+        for level, tpls in RHYTHMS.items():
+            if level > cfg["max_level"]:
+                continue
+            lw = float(np.exp(-0.5 * ((level - target) / 0.9) ** 2))
+            for tpl in tpls:
+                if (not cfg["eighth"]) and any(abs(p - round(p)) > 1e-6 for p in tpl):
+                    continue
+                if drop and (0 not in tpl or level < 2):
+                    continue
+                times = [beat_pos_time(bt, b0 + p) for p in tpl]
+                gaps = np.diff([last_t] + times) if times else [9.0]
+                if len(times) and min(gaps) < cfg["floor"]:
+                    continue
+                if len(times) > 1 and min(np.diff(times)) < cfg["floor"]:
+                    continue
+                st = float(np.mean([strength(t) for t in times])) if times else 0.0
+                w = lw * (0.4 + st) ** 1.3 * (0.45 if tpl == prev_tpl else 1.0)
+                cands.append(tpl)
+                weights.append(w)
+        if not cands or sum(weights) <= 0:
+            continue
+        w = np.array(weights) / sum(weights)
+        tpl = cands[int(np.searchsorted(np.cumsum(w), rng.random() * 0.999999))]
+        prev_tpl = tpl
+
+        for p in tpl:
+            tt = snap(beat_pos_time(bt, b0 + p), period)
+            if tt < first_time or tt > a["duration"] - end_margin:
+                continue
+            raw.append({"t": tt, "pos": p, "drop": bool(drop and p == 0), "sec": s, "label": L})
+
+    raw.sort(key=lambda d: d["t"])
+
+    # ---------- Bước 2: gán loại theo motif + cú nhấn + ràng buộc khả thi ----------
+    times = [d["t"] for d in raw]
+    if not times:
+        return []
+    loud = percentile_rank([window_stat(a["rms"], t, a, 0.2, 0.2, np.mean) for t in times])
+    bright_raw = np.array([window_stat(a["centroid"], t, a, 0.2, 0.2, np.mean) for t in times])
+    bright = percentile_rank(bright_raw)
+    attack = percentile_rank([window_stat(a["onset_env"], t, a, 0.08, 0.08, np.max) for t in times])
+    bass = percentile_rank([window_stat(a["bass_env"], t, a, 0.06, 0.06, np.max) for t in times])
+
+    rng = np.random.default_rng([seed, 99])
+    kept, counts = [], {t: 0 for t in TYPES}
+    cur_sec, motif_i, motif_pos = None, 0, 0
+
+    for k, d in enumerate(raw):
+        if d["sec"] != cur_sec:                      # đoạn mới: bắt đầu lại từ motif đầu tiên của nhãn đó
+            cur_sec, motif_i, motif_pos = d["sec"], 0, 0
+        names = label_motifs.get(d["label"]) or list(MOTIFS)[:1]
+        mname = names[motif_i % len(names)]
+        seq = MOTIFS[mname][0]
+        desired, tag = seq[motif_pos % len(seq)], mname
+        motif_pos += 1
+        if motif_pos >= len(seq):
+            motif_pos, motif_i = 0, motif_i + 1
+
+        mid = 1.0 - 2.0 * abs(bright[k] - 0.5)
+        aff = {
+            "PunchWall": 0.55 * loud[k] + 0.45 * attack[k],
+            "Jump": 0.55 * bright[k] + 0.45 * attack[k],
+            "Crouch": 0.60 * (1.0 - loud[k]) + 0.40 * (1.0 - bright[k]),
+            "DodgeLeft": mid * (0.7 + 0.3 * rng.random()),
+            "DodgeRight": mid * (0.7 + 0.3 * rng.random()),
+        }
+
+        if d["drop"]:
+            desired, tag = "PunchWall", "drop"
+        elif d["pos"] == 0 and loud[k] > 0.8 and bass[k] > 0.8 and rng.random() < 0.4:
+            desired, tag = "PunchWall", "accent"
+        elif bright[k] > 0.9 and attack[k] > 0.7 and rng.random() < 0.3:
+            desired, tag = "Jump", "accent"
+        elif len(kept) >= 8 and any(counts[x] / len(kept) < 0.14 for x in TYPES) and rng.random() < 0.35:
+            desired = min(TYPES, key=lambda x: counts[x])      # cân bằng: loại nào đang quá ít thì được chen vào
+            tag = "balance"
+        elif rng.random() < cfg["mutate"]:
+            if desired in ("DodgeLeft", "DodgeRight"):
+                desired = "DodgeRight" if desired == "DodgeLeft" else "DodgeLeft"
+            else:
+                desired = max(TYPES, key=lambda x: aff[x] + rng.normal(0, 0.15))
+            tag = mname + "~"
+
+        # Thế chỗ khi loại mong muốn không kịp: né sang bên kia -> thử GIỮ nguyên bên đang đứng trước, rồi mới theo âm sắc
+        rest = sorted((x for x in TYPES if x != desired), key=lambda x: -aff[x])
+        if desired in ("DodgeLeft", "DodgeRight"):
+            other = "DodgeRight" if desired == "DodgeLeft" else "DodgeLeft"
+            rest.remove(other)
+            rest.insert(0, other)
+        order = [desired] + rest
+        prev = kept[-1] if kept else None
+        chosen = None
+        for typ in order:
+            if typ == "PunchWall" and tag not in ("drop",) and counts[typ] / max(1, len(kept)) > cfg["punch"]:
+                continue
+            if len(kept) >= 8 and counts[typ] / len(kept) > 0.30:
+                continue                                # không để 1 loại chiếm quá 30% bài (vd. toàn né trái)
+            if prev is not None and d["t"] - prev["time"] < min_gap(prev["type"], typ, cfg, pace):
+                continue
+            if len(kept) >= 3 and all(o["type"] == typ for o in kept[-3:]):
+                continue                                # không quá 3 vật cùng loại liên tiếp
+            chosen = typ
+            if typ != desired:
+                tag = "fix"
+            break
+        if chosen is None:
+            continue
+        counts[chosen] += 1
+        i_here = float(np.interp(d["t"], bt, inten))
+        kept.append({
+            "time": round(d["t"], 3), "type": chosen,
+            "energy": round(float(loud[k]), 3), "brightness": round(float(bright[k]), 3),
+            "intensity": round(i_here, 3),
+            "speed_mult": round(0.85 + 0.40 * i_here, 3),
+            "section": int(d["label"]), "pattern": tag,
+        })
+    return kept
+
+
+def build_obstacles(a, difficulty, first_time, end_margin, seed=0, pace=1.0, legacy=False):
     a["intensity"] = intensity_curve(a)
+    if not legacy and len(a["beat_times"]) >= 12:
+        out = build_patterns(a, difficulty, first_time, end_margin, seed, pace)
+        if out:
+            return out
     chosen = select_times(a, difficulty, first_time, end_margin, pace)
     times = [float(a["beat_times"][i]) for i in chosen]
     rng = np.random.default_rng(seed)
@@ -357,6 +702,11 @@ def save_plot(a, obstacles, path):
         ax2.set_ylim(0, 1.05)
         ax2.set_ylabel("Cường độ 0..1")
         ax2.legend(loc="upper left")
+    if "sections" in a:
+        seg = a["sections"]
+        for i in range(1, len(seg)):
+            if seg[i] != seg[i - 1]:
+                ax[1].axvline(a["beat_times"][i], color="k", ls="--", lw=1.2, alpha=0.6)
     ax[1].set_ylabel("Onset / beat / vật cản")
     ax[1].set_xlabel("Thời gian (s)")
     ax[1].legend(loc="upper right")
@@ -378,6 +728,7 @@ def main():
     ap.add_argument("--seed", type=int, default=None,
                     help="Hạt giống cho phần chọn loại (mặc định suy từ tên + độ dài bài: cùng bài -> cùng kết quả). "
                          "Đổi số này để ra 1 kiểu sắp xếp khác từ cùng 1 bài")
+    ap.add_argument("--legacy", action="store_true", help="Dùng bộ sinh cũ (khoảng cách co giãn + loại theo âm sắc)")
     ap.add_argument("--plot", default=None, help="Lưu biểu đồ phân tích (PNG) để đưa vào báo cáo")
     args = ap.parse_args()
 
@@ -387,7 +738,7 @@ def main():
     stage("Sinh chướng ngại vật theo nhịp")
     seed = args.seed if args.seed is not None else zlib.crc32(
         f"{os.path.basename(args.audio)}|{a['duration']:.2f}".encode("utf-8")) & 0x7FFFFFFF
-    obstacles = build_obstacles(a, args.difficulty, args.first_time, args.end_margin, seed, args.pace)
+    obstacles = build_obstacles(a, args.difficulty, args.first_time, args.end_margin, seed, args.pace, args.legacy)
 
     beatmap = {
         "audio_file": os.path.basename(args.audio),
@@ -404,23 +755,34 @@ def main():
     stage("Lưu beatmap")
     out = args.output or os.path.splitext(args.audio)[0] + "_beatmap.json"
     with open(out, "w", encoding="utf-8") as f:
-        json.dump(beatmap, f, ensure_ascii=False, indent=1)
+        json.dump(beatmap, f, ensure_ascii=False, separators=(",", ":"))
 
     counts = {t: sum(1 for o in obstacles if o["type"] == t) for t in TYPES}
     print(f"BPM ước lượng : {a['bpm']:.1f}")
     print(f"Thời lượng    : {a['duration']:.1f}s, {len(a['beat_times'])} beat")
     print(f"Vật cản       : {len(obstacles)}  {counts}")
     print(f"Đã lưu beatmap: {out}")
+    if len(obstacles) > 1:
+        gaps = np.diff([o["time"] for o in obstacles])
+        pats = {}
+        for o in obstacles:
+            pats[o.get("pattern", "-")] = pats.get(o.get("pattern", "-"), 0) + 1
+        print(f"Khoảng cách   : min {gaps.min():.2f}s, trung bình {gaps.mean():.2f}s, max {gaps.max():.2f}s")
+        print(f"Mẫu dùng      : {pats}")
 
     if args.plot:
         save_plot(a, obstacles, args.plot)
         print(f"Đã lưu biểu đồ: {args.plot}")
 
 
-if __name__ == "__main__":
+def cli():
     try:
         main()
     except Exception as e:
         # Unity đọc dòng [ERROR] này để hiển thị lý do thất bại cho người chơi
         print(f"[ERROR] {e}", file=sys.stderr, flush=True)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    cli()

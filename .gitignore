@@ -5,5 +5,12 @@ venv/
 venv_mediapipe/
 .env
 
+# PyInstaller (build_tools.bat)
+build/
+dist/
+
+# Bản sao lưu trước khi tối ưu
+_backup_before_optimize/
+
 # VS Code
 .vscode/

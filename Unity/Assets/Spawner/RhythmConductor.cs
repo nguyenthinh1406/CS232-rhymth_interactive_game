@@ -57,6 +57,8 @@ public class RhythmConductor : MonoBehaviour
     public float extraPreRoll = 0.5f;
     [Tooltip("Bù độ trễ phát âm thanh (giây). Nghe nhạc muộn hơn vật cản -> tăng; sớm hơn -> giảm (có thể âm)")]
     public float audioOffset = 0f;
+    [Tooltip("Căn lại vị trí đứng (tâm) của người chơi mỗi khi bắt đầu bài - lúc 'Chuẩn bị', hãy đứng yên giữa khung hình")]
+    public bool recalibrateOnStart = true;
 
     [Header("Trạng thái (chỉ đọc)")]
     public float bpm;
@@ -79,6 +81,9 @@ public class RhythmConductor : MonoBehaviour
     private int _obsIndex;
     private int _beatIndex;
     private float _flash;
+    private GUIStyle _hudStyle, _bigStyle;
+    private bool _newBest;
+    private long _bestScore;
 
     void Awake()
     {
@@ -146,7 +151,7 @@ public class RhythmConductor : MonoBehaviour
         finished = false;
         _flash = 0f;
 
-        foreach (var o in FindObjectsByType<Obstacle>(FindObjectsSortMode.None))
+        foreach (var o in FindObjectsByType<Obstacle>())
             Destroy(o.gameObject);
     }
 
@@ -168,7 +173,9 @@ public class RhythmConductor : MonoBehaviour
         }
         else
         {
-            _songTime = Mathf.Lerp(_songTime + Time.unscaledDeltaTime, dspBased, 0.2f);
+            // Hệ số làm mượt theo THỜI GIAN (≈0.2/frame ở 60 FPS) để hành vi không đổi theo FPS như Lerp(…, 0.2f) cố định
+            float k = 1f - Mathf.Exp(-13f * Time.unscaledDeltaTime);
+            _songTime = Mathf.Lerp(_songTime + Time.unscaledDeltaTime, dspBased, k);
         }
 
         // Sinh vật cản khi tới lúc: bay mất leadTime giây để tới người chơi
@@ -198,6 +205,8 @@ public class RhythmConductor : MonoBehaviour
         if (!finished && _songTime > music.length)
         {
             finished = true;
+            if (ScoreManager.Instance != null)
+                _newBest = ScoreManager.Instance.FinalizeSong($"{_map.audio_file}|{_map.difficulty}", out _bestScore);
             isPlaying = false;
             Debug.Log("[RhythmConductor] Hết bài.");
         }
@@ -208,6 +217,8 @@ public class RhythmConductor : MonoBehaviour
     {
         if (_started || !enabled || _map == null || music == null) return;
         _pending = false;
+
+        if (recalibrateOnStart && spawner.player != null) spawner.player.Recalibrate();
 
         float preRoll = spawner.leadTime + extraPreRoll;
         _dspSongStart = AudioSettings.dspTime + preRoll;
@@ -227,8 +238,14 @@ public class RhythmConductor : MonoBehaviour
     {
         if (!_started) return;
 
-        var style = new GUIStyle(GUI.skin.label) { fontSize = 22, fontStyle = FontStyle.Bold, alignment = TextAnchor.UpperRight };
-        style.normal.textColor = Color.white;
+        // Tạo GUIStyle 1 lần (OnGUI chạy ≥2 lần/frame, tạo mới mỗi lần sinh rác cho GC)
+        if (_hudStyle == null)
+        {
+            _hudStyle = new GUIStyle(GUI.skin.label) { fontSize = 22, fontStyle = FontStyle.Bold, alignment = TextAnchor.UpperRight };
+            _hudStyle.normal.textColor = Color.white;
+            _bigStyle = new GUIStyle(_hudStyle) { fontSize = 40, alignment = TextAnchor.MiddleCenter };
+        }
+        var style = _hudStyle;
 
         float w = 260f;
         float x = Screen.width - w - 15f;
@@ -242,11 +259,15 @@ public class RhythmConductor : MonoBehaviour
 
         if (finished)
         {
-            var big = new GUIStyle(style) { fontSize = 40, alignment = TextAnchor.MiddleCenter };
+            var big = _bigStyle;
             string summary = "HẾT BÀI";
-            if (ScoreManager.Instance != null)
-                summary += $"\nNé được {ScoreManager.Instance.hits} - Trúng {ScoreManager.Instance.misses}\nCombo cao nhất {ScoreManager.Instance.bestCombo}";
-            GUI.Label(new Rect(0, Screen.height * 0.3f, Screen.width, 200), summary, big);
+            var sm = ScoreManager.Instance;
+            if (sm != null)
+                summary = $"HẾT BÀI  -  HẠNG {sm.Rank}\n" +
+                          $"{sm.score:N0} điểm   {sm.Accuracy * 100f:F2}%   combo {sm.bestCombo}x\n" +
+                          $"PERFECT {sm.perfect} · GREAT {sm.great} · GOOD {sm.good} · MISS {sm.misses}\n" +
+                          (_newBest ? "KỶ LỤC MỚI!" : $"Kỷ lục: {_bestScore:N0}");
+            GUI.Label(new Rect(0, Screen.height * 0.22f, Screen.width, 260), summary, big);
         }
     }
 }
