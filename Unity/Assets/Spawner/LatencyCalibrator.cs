@@ -24,15 +24,17 @@ public class LatencyCalibrator : MonoBehaviour
     [Header("Tham chiếu (để trống = tự tìm)")]
     public UdpActionReceiver receiver;
     public ObstacleSpawner spawner;
+    public RhythmConductor conductor;
 
     [Header("Thông số đo")]
     public int totalBeats = 12;
     public int warmupBeats = 3;
-    [Tooltip("Khoảng cách giữa 2 nhịp (giây). Đủ lớn để độ trễ < nửa khoảng này vẫn gán đúng nhịp")]
-    public float period = 0.8f;
+    [Tooltip("Khoảng cách giữa 2 nhịp (giây). Đủ lớn để độ trễ tới ~750 ms vẫn gán đúng nhịp mà không bị nhảy sang nhịp sau")]
+    public float period = 1.0f;
     [Tooltip("Giây chờ từ lúc bấm tới nhịp đầu tiên")]
     public float lead = 2.0f;
     public int minSamples = 5;
+    private const double EarlyBias = 0.20; // cửa sổ gán nhịp: [-0.20s, +(period - 0.20s)] để hỗ trợ độ trễ lớn (tới 750ms)
 
     private enum State { Idle, Running, Result }
     private State _state = State.Idle;
@@ -54,6 +56,7 @@ public class LatencyCalibrator : MonoBehaviour
     {
         if (receiver == null) receiver = FindAnyObjectByType<UdpActionReceiver>();
         if (spawner == null) spawner = FindAnyObjectByType<ObstacleSpawner>();
+        if (conductor == null) conductor = FindAnyObjectByType<RhythmConductor>();
         _source = gameObject.AddComponent<AudioSource>();   // nguồn riêng, không đụng AudioSource của RhythmConductor
         _source.playOnAwake = false;
         _source.loop = false;
@@ -84,7 +87,7 @@ public class LatencyCalibrator : MonoBehaviour
     void BuildClip()
     {
         const int sr = 44100;
-        int total = (int)((lead + totalBeats * period + 0.6f) * sr);
+        int total = (int)((lead + totalBeats * period + 0.9f) * sr);
         var data = new float[total];
         int clickLen = (int)(0.06f * sr);
         for (int b = 0; b < totalBeats; b++)
@@ -112,20 +115,22 @@ public class LatencyCalibrator : MonoBehaviour
             if (e == "punch" || e == "jump" || e == "kick") { any = true; break; }
         if (!any) return;
 
-        double rel = AudioSettings.dspTime - _beat0;
-        int k = (int)Math.Round(rel / period);
+        // Trừ packetAge (độ trễ động MediaPipe + UDP) giống hệt PlayerActionController để không bù đúp
+        double rel = AudioSettings.dspTime - Mathf.Clamp(p.packetAge, 0f, 0.35f) - _beat0;
+        // Dịch tâm cửa sổ sang phía dương [-EarlyBias, period - EarlyBias] để máy trễ 400-750ms không bị làm tròn sang nhịp k+1 thành số âm
+        int k = (int)Math.Floor((rel + EarlyBias) / period);
         if (k < warmupBeats || k >= totalBeats) return;
 
         double off = rel - k * period;
-        if (Math.Abs(off) > period * 0.5 - 0.05) return;   // sát giữa 2 nhịp -> mơ hồ, bỏ
-        if (!_usedBeats.Add(k)) return;                    // mỗi nhịp chỉ lấy 1 mẫu
+        if (off < -EarlyBias + 0.05 || off > period - EarlyBias - 0.05) return; // sát ranh giới giữa 2 nhịp -> mơ hồ, bỏ
+        if (!_usedBeats.Add(k)) return;                                         // mỗi nhịp chỉ lấy 1 mẫu
         _offsets.Add((float)off);
     }
 
     void Update()
     {
         if (_state != State.Running) return;
-        if (AudioSettings.dspTime > _beat0 + (totalBeats - 1) * period + 0.6) Finish();
+        if (AudioSettings.dspTime > _beat0 + (totalBeats - 1) * period + 0.85) Finish();
     }
 
     void Finish()
@@ -158,11 +163,13 @@ public class LatencyCalibrator : MonoBehaviour
 
     void Apply()
     {
-        float v = Mathf.Clamp(_median, 0f, 0.6f);
+        // Đồng nhất với RhythmConductor.audioOffset: thời điểm chấm thực tế là hitTime + audioOffset + judgeLatency
+        float audioOff = (conductor != null) ? conductor.audioOffset : 0f;
+        float v = Mathf.Clamp(_median - audioOff, 0f, 0.75f);
         if (spawner != null) spawner.judgeLatency = v;
         PlayerPrefs.SetFloat(PrefKey, v);
         PlayerPrefs.Save();
-        Debug.Log($"[LatencyCalibrator] Đã đặt judgeLatency = {v * 1000f:F0} ms (từ {_offsets.Count} mẫu, dao động ±{_spread * 1000f:F0} ms)");
+        Debug.Log($"[LatencyCalibrator] Đã đặt judgeLatency = {v * 1000f:F0} ms (đo {_median * 1000f:F0} ms, audioOffset {audioOff * 1000f:+0;-0} ms, {_offsets.Count} mẫu, ±{_spread * 1000f:F0} ms)");
         _state = State.Idle;
     }
 
@@ -246,7 +253,10 @@ public class LatencyCalibrator : MonoBehaviour
         {
             GUILayout.Label($"Độ trễ đo được: {_median * 1000f:F0} ms", _title);
             GUILayout.Label($"Từ {_offsets.Count} mẫu, dao động ±{_spread * 1000f:F0} ms", _label);
-            if (_median < 0f)
+            float audioOff = (conductor != null) ? conductor.audioOffset : 0f;
+            if (Mathf.Abs(audioOff) > 0.001f)
+                GUILayout.Label($"Đang có Audio Offset {audioOff * 1000f:+0;-0} ms → judgeLatency sẽ đặt thành {Mathf.Clamp(_median - audioOff, 0f, 0.75f) * 1000f:F0} ms.", _small);
+            if (_median - audioOff < 0f)
                 GUILayout.Label("Bạn thường cử động SỚM hơn tiếng; giá trị âm sẽ được đặt về 0.", _small);
             if (_spread > 0.12f)
                 GUILayout.Label("⚠ Độ dao động khá lớn — kết quả kém tin cậy, nên đo lại.", _small);

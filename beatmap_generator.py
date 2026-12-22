@@ -30,8 +30,10 @@ Chạy:
 """
 
 import argparse
+import gzip
 import json
 import os
+import struct
 import sys
 import time
 import zlib
@@ -65,11 +67,22 @@ DIFFICULTY = {
 
 
 def percentile_rank(x):
-    """Đổi mảng giá trị sang thứ hạng 0..1 (không phụ thuộc thang đo/âm lượng)."""
+    """Đổi mảng giá trị sang thứ hạng 0..1 (xử lý đồng hạng bằng trung bình thứ hạng, không lệch theo vị trí)."""
     x = np.asarray(x, dtype=float)
-    if len(x) <= 1:
+    n = len(x)
+    if n <= 1:
         return np.zeros_like(x)
-    return np.argsort(np.argsort(x)) / (len(x) - 1)
+    order = np.argsort(x, kind="mergesort")
+    sorted_x = x[order]
+    ranks = np.empty(n, dtype=float)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_x[j] == sorted_x[i]:
+            j += 1
+        ranks[order[i:j]] = 0.5 * (i + j - 1)
+        i = j
+    return ranks / (n - 1)
 
 
 def bass_onset(S, sr, n_fft=2048, cutoff_hz=150.0):
@@ -103,11 +116,13 @@ def align_beats(beat_times, env, hop, sr, duration):
     # Canh từng beat vào đỉnh bass gần nhất trong +-min(60ms, 20% chu kỳ)
     win = min(0.06, 0.2 * period)
     w = max(1, int(round(win * sr / hop)))
+    # Dùng phân vị 95 thay vì env.max() để 1 tiếng nổ/drop duy nhất không làm hỏng ngưỡng canh của cả bài
+    env_ref = float(np.percentile(env, 95)) if len(env) else 0.0
     snapped = []
     for t in beat_times:
         f = int(librosa.time_to_frames(t, sr=sr, hop_length=hop))
         lo, hi = max(0, f - w), min(len(env), f + w + 1)
-        if hi > lo and env[lo:hi].max() > 0.2 * env.max():
+        if hi > lo and env_ref > 0.0 and env[lo:hi].max() > 0.2 * env_ref:
             f = lo + int(np.argmax(env[lo:hi]))
         snapped.append(float(librosa.frames_to_time(f, sr=sr, hop_length=hop)))
     return np.array(sorted(set(snapped)))
@@ -218,7 +233,7 @@ def select_times(a, difficulty, first_time, end_margin, pace=1.0):
         return max(floor, (gmax - (gmax - gmin) * i) * tempo_f / max(pace, 1e-6))
 
     i0 = int(np.searchsorted(beats, first_time))
-    if i0 >= n:
+    if i0 >= n or float(beats[i0]) > a["duration"] - end_margin:
         return []
     chosen, last_t = [i0], float(beats[i0])
     while True:
@@ -420,7 +435,11 @@ def find_sections(a, label_thresh=0.6):
     if n < 16 or k < 2 or a.get("mfcc") is None:
         return seg, lab
     try:
-        feat = librosa.util.sync(a["mfcc"], a["beat_frames"], aggregate=np.mean)[:, 1:n + 1]
+        bf = np.asarray(a["beat_frames"], dtype=int)
+        synced = librosa.util.sync(a["mfcc"], bf, aggregate=np.mean)
+        # librosa.util.sync chỉ chèn mốc 0 ở đầu nếu bf[0] > 0; xử lý đúng cả khi beat đầu nằm ở frame 0
+        start_col = 1 if (len(bf) > 0 and bf[0] > 0) else 0
+        feat = synced[:, start_col:start_col + n]
         if feat.shape[1] != n:
             return seg, lab
         feat = (feat - feat.mean(axis=1, keepdims=True)) / (feat.std(axis=1, keepdims=True) + 1e-9)
@@ -444,11 +463,15 @@ def find_sections(a, label_thresh=0.6):
 
 
 def beat_pos_time(bt, pos):
-    """Đổi vị trí beat (số thực) sang giây, nội suy giữa các beat (ngoại suy ở cuối)."""
+    """Đổi vị trí beat (số thực) sang giây, nội suy giữa các beat (ngoại suy bằng chu kỳ trung vị ở cuối)."""
     n = len(bt)
     i = int(np.floor(pos))
+    if i < 0:
+        med = float(np.median(np.diff(bt))) if n >= 2 else 0.5
+        return float(bt[0] + pos * med)
     if i >= n - 1:
-        return float(bt[-1] + (pos - (n - 1)) * (bt[-1] - bt[-2]))
+        med = float(np.median(np.diff(bt))) if n >= 2 else 0.5
+        return float(bt[-1] + (pos - (n - 1)) * med)
     return float(bt[i] + (pos - i) * (bt[i + 1] - bt[i]))
 
 
@@ -475,7 +498,8 @@ def build_patterns(a, difficulty, first_time, end_margin, seed, pace):
     label_motifs = {}
     for L in np.unique(lab):
         L = int(L)
-        cls = seg_cls[int(seg[np.argmax(lab == L)])]
+        m_L = float(np.mean(inten[lab == L]))
+        cls = 0 if m_L < q_lo else (2 if m_L > q_hi else 1)
         pool = [name for name, (_, en) in MOTIFS.items() if cls in en]
         r = np.random.default_rng([seed, L, 11])
         r.shuffle(pool)
@@ -525,7 +549,8 @@ def build_patterns(a, difficulty, first_time, end_margin, seed, pace):
         if t_bar < first_time - 0.5 * (bt[min(b0 + 1, n - 1)] - bt[b0]) or t_bar > a["duration"] - end_margin:
             continue
 
-        bar_dur = float(bt[min(b0 + bar_len, n - 1)] - bt[b0])
+        # Dùng beat_pos_time để ô nhịp cuối (b0 + bar_len == n) vẫn tính đủ 4 beat thay vì bị hụt còn 3 beat
+        bar_dur = beat_pos_time(bt, b0 + bar_len) - float(bt[b0])
         period = bar_dur / bar_len
         i_bar = float(np.mean(inten[b0:b0 + bar_len]))
         gap_i = gmax - (gmax - gmin) * i_bar
@@ -542,6 +567,7 @@ def build_patterns(a, difficulty, first_time, end_margin, seed, pace):
             if level > cfg["max_level"]:
                 continue
             lw = float(np.exp(-0.5 * ((level - target) / 0.9) ** 2))
+            lvl_cands, lvl_scores = [], []
             for tpl in tpls:
                 if (not cfg["eighth"]) and any(abs(p - round(p)) > 1e-6 for p in tpl):
                     continue
@@ -551,12 +577,16 @@ def build_patterns(a, difficulty, first_time, end_margin, seed, pace):
                 gaps = np.diff([last_t] + times) if times else [9.0]
                 if len(times) and min(gaps) < cfg["floor"]:
                     continue
-                if len(times) > 1 and min(np.diff(times)) < cfg["floor"]:
-                    continue
                 st = float(np.mean([strength(t) for t in times])) if times else 0.0
-                w = lw * (0.4 + st) ** 1.3 * (0.45 if tpl == prev_tpl else 1.0)
-                cands.append(tpl)
-                weights.append(w)
+                sc = (0.4 + st) ** 1.3 * (0.45 if tpl == prev_tpl else 1.0)
+                lvl_cands.append(tpl)
+                lvl_scores.append(sc)
+            if lvl_cands:
+                # Chia đều trọng số mức (lw) cho số mẫu hợp lệ để tránh thiên lệch về mức có nhiều mẫu hơn
+                per_tpl = lw / len(lvl_cands)
+                for tpl, sc in zip(lvl_cands, lvl_scores):
+                    cands.append(tpl)
+                    weights.append(per_tpl * sc)
         if not cands or sum(weights) <= 0:
             continue
         w = np.array(weights) / sum(weights)
@@ -583,18 +613,45 @@ def build_patterns(a, difficulty, first_time, end_margin, seed, pace):
 
     rng = np.random.default_rng([seed, 99])
     kept, counts = [], {t: 0 for t in TYPES}
-    cur_sec, motif_i, motif_pos = None, 0, 0
+    cur_sec, motif_i, motif_pos, cur_mname = None, 0, 0, None
+
+    def pick_fitting_motif(names, start_k, prev_obj, prefer_idx):
+        """Chọn motif trong bộ của nhãn đoạn ít vi phạm min_gap/trần tỉ lệ nhất với các mốc thời gian sắp tới.
+        Khi hoà điểm vẫn ưu tiên đúng thứ tự prefer_idx để các đoạn cùng nhãn giữ nguyên riff lặp lại."""
+        best_name, best_key = names[prefer_idx % len(names)], None
+        n_kept = len(kept)
+        for idx, name in enumerate(names):
+            seq_cand = MOTIFS[name][0]
+            violations = 0
+            p_type = prev_obj["type"] if prev_obj is not None else None
+            p_time = prev_obj["time"] if prev_obj is not None else None
+            for step, typ in enumerate(seq_cand):
+                rk = start_k + step
+                if rk >= len(raw) or raw[rk]["sec"] != raw[start_k]["sec"]:
+                    break
+                t_cur = raw[rk]["t"]
+                if p_type is not None and t_cur - p_time < min_gap(p_type, typ, cfg, pace):
+                    violations += 1
+                if typ == "PunchWall" and n_kept > 0 and counts[typ] / n_kept > cfg["punch"]:
+                    violations += 1
+                elif n_kept >= 8 and counts[typ] / n_kept > 0.30:
+                    violations += 1
+                p_type, p_time = typ, t_cur
+            # Ưu tiên: ít vi phạm nhất -> không lặp motif vừa xong (nếu có >1 lựa chọn) -> đúng thứ tự prefer_idx
+            key = (violations, 1 if (len(names) > 1 and name == cur_mname) else 0, (idx - prefer_idx) % len(names))
+            if best_key is None or key < best_key:
+                best_key, best_name = key, name
+        return best_name
 
     for k, d in enumerate(raw):
         if d["sec"] != cur_sec:                      # đoạn mới: bắt đầu lại từ motif đầu tiên của nhãn đó
-            cur_sec, motif_i, motif_pos = d["sec"], 0, 0
+            cur_sec, motif_i, motif_pos, cur_mname = d["sec"], 0, 0, None
         names = label_motifs.get(d["label"]) or list(MOTIFS)[:1]
-        mname = names[motif_i % len(names)]
+        if motif_pos == 0 or cur_mname not in MOTIFS:
+            cur_mname = pick_fitting_motif(names, k, kept[-1] if kept else None, motif_i % len(names))
+        mname = cur_mname
         seq = MOTIFS[mname][0]
         desired, tag = seq[motif_pos % len(seq)], mname
-        motif_pos += 1
-        if motif_pos >= len(seq):
-            motif_pos, motif_i = 0, motif_i + 1
 
         mid = 1.0 - 2.0 * abs(bright[k] - 0.5)
         aff = {
@@ -633,7 +690,7 @@ def build_patterns(a, difficulty, first_time, end_margin, seed, pace):
         for typ in order:
             if typ == "PunchWall" and tag not in ("drop",) and counts[typ] / max(1, len(kept)) > cfg["punch"]:
                 continue
-            if len(kept) >= 8 and counts[typ] / len(kept) > 0.30:
+            if tag != "drop" and len(kept) >= 8 and counts[typ] / len(kept) > 0.30:
                 continue                                # không để 1 loại chiếm quá 30% bài (vd. toàn né trái)
             if prev is not None and d["t"] - prev["time"] < min_gap(prev["type"], typ, cfg, pace):
                 continue
@@ -645,6 +702,10 @@ def build_patterns(a, difficulty, first_time, end_margin, seed, pace):
             break
         if chosen is None:
             continue
+        # Chỉ tiến vị trí motif khi vật thật sự được giữ lại
+        motif_pos += 1
+        if motif_pos >= len(seq):
+            motif_pos, motif_i = 0, motif_i + 1
         counts[chosen] += 1
         i_here = float(np.interp(d["t"], bt, inten))
         kept.append({
@@ -716,10 +777,179 @@ def save_plot(a, obstacles, path):
     plt.close(fig)
 
 
+CBM_MAGIC = b"CBM1"
+_DIFF_TO_CODE = {"easy": 0, "normal": 1, "hard": 2}
+_CODE_TO_DIFF = {0: "easy", 1: "normal", 2: "hard"}
+_TYPE_TO_CODE = {name: i for i, name in enumerate(TYPES)}
+
+
+def _write_varint(buf, n):
+    """Mã hoá số nguyên không âm theo chuẩn unsigned LEB128 (số nhỏ <128 chỉ tốn 1 byte)."""
+    n = max(0, int(n))
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            buf.append(b | 0x80)
+        else:
+            buf.append(b)
+            return
+
+
+def _read_varint(data, pos):
+    val, shift = 0, 0
+    while True:
+        if pos >= len(data):
+            raise ValueError("Dữ liệu CBM bị cắt cụt khi đọc varint.")
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 35:
+            raise ValueError("Varint trong CBM không hợp lệ.")
+
+
+def encode_cbm(beatmap):
+    """
+    Nén beatmap sang định dạng nhị phân CBM1 (Delta Encoding + Varint + Lượng tử hoá + SoA + GZip):
+      - Thời điểm beats / obstacles: mã hoá sai phân (Delta) theo mili-giây + LEB128 -> KHÔNG mất mát độ chính xác nhịp (1 ms).
+      - Loại vật cản: 1 byte (0..4) thay vì chuỗi tên.
+      - Đặc trưng energy/brightness/intensity: lượng tử hoá 0..1 -> uint8 (0..255); speed_mult -> uint8 (bước 0,01).
+      - Sắp xếp theo Structure-of-Arrays (SoA) để GZip (LZ77 + Huffman) nén tối đa chuỗi motif & đặc trưng biến thiên chậm.
+      - Header 5 byte không nén: b"CBM1" + mã độ khó (giúp Unity kiểm tra độ khó tức thì không cần giải nén).
+    """
+    raw = bytearray()
+    audio_b = str(beatmap.get("audio_file", "")).encode("utf-8")[:65535]
+    raw += struct.pack("<H", len(audio_b))
+    raw += audio_b
+
+    diff = str(beatmap.get("difficulty", "normal"))
+    diff_code = _DIFF_TO_CODE.get(diff, 255)
+    raw.append(diff_code)
+    if diff_code == 255:
+        db = diff.encode("utf-8")[:65535]
+        raw += struct.pack("<H", len(db))
+        raw += db
+
+    bpm_x100 = max(0, min(65535, int(round(float(beatmap.get("bpm", 0.0)) * 100.0))))
+    dur_ms = max(0, min(0xFFFFFFFF, int(round(float(beatmap.get("duration", 0.0)) * 1000.0))))
+    ana_cs = max(0, min(65535, int(round(float(beatmap.get("analysis_seconds", 0.0)) * 100.0))))
+    seed = int(beatmap.get("seed", 0)) & 0xFFFFFFFF
+    pace_x1000 = max(0, min(65535, int(round(float(beatmap.get("pace", 1.0)) * 1000.0))))
+    raw += struct.pack("<HIHIH", bpm_x100, dur_ms, ana_cs, seed, pace_x1000)
+
+    # Mảng beats: Delta Encoding (ms) + Varint
+    beats = beatmap.get("beats") or []
+    _write_varint(raw, len(beats))
+    prev_ms = 0
+    for t in beats:
+        ms = max(0, int(round(float(t) * 1000.0)))
+        d = max(0, ms - prev_ms)
+        _write_varint(raw, d)
+        prev_ms += d
+
+    # Mảng obstacles: Structure-of-Arrays (SoA)
+    obs = beatmap.get("obstacles") or []
+    _write_varint(raw, len(obs))
+    prev_ms = 0
+    for o in obs:
+        ms = max(0, int(round(float(o.get("time", 0.0)) * 1000.0)))
+        d = max(0, ms - prev_ms)
+        _write_varint(raw, d)
+        prev_ms += d
+
+    raw.extend(_TYPE_TO_CODE.get(o.get("type", "Jump"), 0) for o in obs)
+    raw.extend(max(0, min(255, int(round(float(o.get("energy", 0.0)) * 255.0)))) for o in obs)
+    raw.extend(max(0, min(255, int(round(float(o.get("brightness", 0.0)) * 255.0)))) for o in obs)
+    raw.extend(max(0, min(255, int(round(float(o.get("intensity", 0.0)) * 255.0)))) for o in obs)
+    raw.extend(max(0, min(255, int(round(float(o.get("speed_mult", 1.0)) * 100.0)))) for o in obs)
+
+    gz = gzip.compress(bytes(raw), compresslevel=9, mtime=0)
+    return CBM_MAGIC + bytes([diff_code]) + gz
+
+
+def decode_cbm(blob):
+    """Giải mã file beatmap nén CBM1 trở lại dict tương đương JSON."""
+    if len(blob) < 6 or blob[:4] != CBM_MAGIC:
+        raise ValueError("Không đúng định dạng CBM1.")
+    data = gzip.decompress(blob[5:])
+    pos = 0
+
+    (name_len,) = struct.unpack_from("<H", data, pos)
+    pos += 2
+    audio_file = data[pos:pos + name_len].decode("utf-8")
+    pos += name_len
+
+    diff_code = data[pos]
+    pos += 1
+    if diff_code == 255:
+        (dlen,) = struct.unpack_from("<H", data, pos)
+        pos += 2
+        difficulty = data[pos:pos + dlen].decode("utf-8")
+        pos += dlen
+    else:
+        difficulty = _CODE_TO_DIFF.get(diff_code, "normal")
+
+    bpm_x100, dur_ms, ana_cs, seed, pace_x1000 = struct.unpack_from("<HIHIH", data, pos)
+    pos += 14
+
+    beat_n, pos = _read_varint(data, pos)
+    beats = []
+    cur_ms = 0
+    for _ in range(beat_n):
+        d, pos = _read_varint(data, pos)
+        cur_ms += d
+        beats.append(round(cur_ms / 1000.0, 3))
+
+    obs_n, pos = _read_varint(data, pos)
+    obs_times = []
+    cur_ms = 0
+    for _ in range(obs_n):
+        d, pos = _read_varint(data, pos)
+        cur_ms += d
+        obs_times.append(round(cur_ms / 1000.0, 3))
+
+    if pos + 5 * obs_n > len(data):
+        raise ValueError("Dữ liệu CBM1 bị cắt cụt ở mảng thuộc tính vật cản.")
+    types_b = data[pos:pos + obs_n]; pos += obs_n
+    energy_b = data[pos:pos + obs_n]; pos += obs_n
+    bright_b = data[pos:pos + obs_n]; pos += obs_n
+    inten_b = data[pos:pos + obs_n]; pos += obs_n
+    speed_b = data[pos:pos + obs_n]; pos += obs_n
+
+    obstacles = [
+        {
+            "time": obs_times[i],
+            "type": TYPES[types_b[i]] if types_b[i] < len(TYPES) else TYPES[0],
+            "energy": round(energy_b[i] / 255.0, 3),
+            "brightness": round(bright_b[i] / 255.0, 3),
+            "intensity": round(inten_b[i] / 255.0, 3),
+            "speed_mult": round(speed_b[i] / 100.0, 3),
+        }
+        for i in range(obs_n)
+    ]
+
+    return {
+        "audio_file": audio_file,
+        "bpm": round(bpm_x100 / 100.0, 2),
+        "duration": round(dur_ms / 1000.0, 2),
+        "difficulty": difficulty,
+        "analysis_seconds": round(ana_cs / 100.0, 2),
+        "seed": seed,
+        "pace": round(pace_x1000 / 1000.0, 3),
+        "beats": beats,
+        "obstacles": obstacles,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("audio", help="File nhạc (.wav/.ogg/.mp3/.flac)")
-    ap.add_argument("-o", "--output", default=None, help="File beatmap JSON (mặc định: <tên nhạc>_beatmap.json)")
+    ap.add_argument("-o", "--output", default=None, help="File beatmap (.cbm nén hoặc .json; mặc định: <tên nhạc>_beatmap.cbm)")
+    ap.add_argument("--format", choices=["auto", "cbm", "json"], default="auto",
+                    help="Định dạng lưu: cbm (nén Delta+Quantization+GZip), json (thuần), auto (suy theo đuôi file)")
     ap.add_argument("--difficulty", choices=list(DIFFICULTY), default="normal")
     ap.add_argument("--first-time", type=float, default=4.0, help="Vật cản đầu tiên không sớm hơn mốc này (giây)")
     ap.add_argument("--end-margin", type=float, default=2.0, help="Không sinh vật cản trong N giây cuối bài")
@@ -753,14 +983,32 @@ def main():
     }
 
     stage("Lưu beatmap")
-    out = args.output or os.path.splitext(args.audio)[0] + "_beatmap.json"
-    with open(out, "w", encoding="utf-8") as f:
-        json.dump(beatmap, f, ensure_ascii=False, separators=(",", ":"))
+    fmt = args.format
+    if fmt == "auto":
+        if args.output and args.output.lower().endswith(".json"):
+            fmt = "json"
+        else:
+            fmt = "cbm"
+    default_ext = ".cbm" if fmt == "cbm" else ".json"
+    out = args.output or os.path.splitext(args.audio)[0] + "_beatmap" + default_ext
+
+    json_bytes = json.dumps(beatmap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if fmt == "cbm":
+        cbm_bytes = encode_cbm(beatmap)
+        with open(out, "wb") as f:
+            f.write(cbm_bytes)
+        ratio = 100.0 * (1.0 - len(cbm_bytes) / max(1, len(json_bytes)))
+        size_line = f"Nén CBM       : {len(json_bytes):,} B (JSON) -> {len(cbm_bytes):,} B (CBM, giảm {ratio:.1f}%)"
+    else:
+        with open(out, "wb") as f:
+            f.write(json_bytes)
+        size_line = f"Dung lượng    : {len(json_bytes):,} B (JSON)"
 
     counts = {t: sum(1 for o in obstacles if o["type"] == t) for t in TYPES}
     print(f"BPM ước lượng : {a['bpm']:.1f}")
     print(f"Thời lượng    : {a['duration']:.1f}s, {len(a['beat_times'])} beat")
     print(f"Vật cản       : {len(obstacles)}  {counts}")
+    print(size_line)
     print(f"Đã lưu beatmap: {out}")
     if len(obstacles) > 1:
         gaps = np.diff([o["time"] for o in obstacles])

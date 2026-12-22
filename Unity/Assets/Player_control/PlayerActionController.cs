@@ -33,8 +33,8 @@ public class PlayerActionController : MonoBehaviour
     [Range(2f, 40f)] public float positionSmoothing = 18f;
     [Tooltip("Hệ số nhân độ lệch ngang (1 = bước 1 m ngoài đời, nhân vật lệch 1 m)")]
     public float lateralGain = 1f;
-    [Tooltip("Hệ số nhân độ lệch tiến/lùi")]
-    public float depthGain = 1f;
+    [Tooltip("Hệ số nhân độ lệch tiến/lùi (mặc định 0 để nhân vật giữ đúng mặt phẳng chấm điểm Z của vật cản)")]
+    public float depthGain = 0f;
     [Tooltip("Thời gian (giây) lấy trung bình vị trí khi căn mốc")]
     public float calibrationSeconds = 0.5f;
 
@@ -58,6 +58,8 @@ public class PlayerActionController : MonoBehaviour
     public bool showDebugHud = true;
 
     // Trạng thái chỉ đọc - Obstacle dùng để chấm va chạm
+    public Vector3 Origin => _origin;
+    public float PipelineLatencySeconds => (receiver != null) ? Mathf.Clamp(receiver.PipelineLatencyMs * 0.001f, 0f, 0.35f) : 0f;
     public bool IsCrouching { get; private set; }
     public bool IsGrounded => _controller.isGrounded;
     public bool IsCalibrated { get; private set; }
@@ -126,6 +128,8 @@ public class PlayerActionController : MonoBehaviour
         _calCount = 0;
         _sumX = _sumZ = 0f;
         _offX = _offZ = 0f;
+        var retargeter = GetComponent<PoseRetargeter>();
+        if (retargeter != null) retargeter.RecalibrateRoot();
     }
 
     // Được gọi mỗi khi có gói UDP mới (có thể vài lần giữa 2 frame Unity)
@@ -142,11 +146,15 @@ public class PlayerActionController : MonoBehaviour
         }
         else
         {
-            float dx = (flipX ? -p.move_dx : p.move_dx);
+            // Ảnh webcam không lật gương -> bước sang PHẢI ngoài đời làm x ảnh GIẢM (âm), cần đảo dấu cho khớp PoseRetargeter & +X màn hình
+            float dx = (flipX ? p.move_dx : -p.move_dx);
             float dz = (flipZ ? -p.move_dz : p.move_dz);
             float mult = p.crouch ? crouchSpeedMultiplier : 1f;
             _pendingMove += new Vector3(dx, 0, dz) * mult;
         }
+
+        // Lùi mốc thời điểm sự kiện về đúng lúc chụp ảnh từ webcam (bù trễ động MediaPipe + UDP từng frame)
+        float eventTime = Time.time - Mathf.Clamp(p.packetAge, 0f, 0.35f);
 
         if (p.events != null)
         {
@@ -157,7 +165,7 @@ public class PlayerActionController : MonoBehaviour
                 switch (e)
                 {
                     case "jump":
-                        LastJumpTime = Time.time;
+                        LastJumpTime = Mathf.Max(LastJumpTime, eventTime);
                         if (_controller.isGrounded)
                         {
                             _velocity.y = jumpForce;
@@ -165,17 +173,18 @@ public class PlayerActionController : MonoBehaviour
                         }
                         break;
                     case "punch":
-                        LastPunchTime = Time.time;
+                        LastPunchTime = Mathf.Max(LastPunchTime, eventTime);
                         if (animator != null) animator.SetTrigger(PunchHash);
                         break;
                     case "kick":
-                        LastKickTime = Time.time;
+                        LastKickTime = Mathf.Max(LastKickTime, eventTime);
                         if (animator != null) animator.SetTrigger(KickHash);
                         break;
                 }
             }
         }
 
+        // Crouch là trạng thái liên tục đọc tại thời điểm Unity nhận gói -> dùng Time.time để giữ nguyên cửa sổ crouchGrace
         IsCrouching = p.crouch;
         if (p.crouch) LastCrouchTime = Time.time;
         if (animator != null) animator.SetBool(CrouchHash, p.crouch);
@@ -199,8 +208,9 @@ public class PlayerActionController : MonoBehaviour
             return;
         }
 
-        // pos_x: dương = sang phải theo ảnh camera. pos_z: lớn = xa camera hơn (nên lại gần => z nhân vật tăng, như bản cũ)
-        _offX = (p.pos_x - _refX) * lateralGain * (flipX ? -1f : 1f);
+        // Ảnh webcam không lật gương: bước sang PHẢI ngoài đời làm pos_x GIẢM -> đảo dấu để nhân vật đi sang +X (khớp PoseRetargeter & DodgeRight).
+        // pos_z: lớn = xa camera hơn (nên lại gần => z nhân vật tăng).
+        _offX = -(p.pos_x - _refX) * lateralGain * (flipX ? -1f : 1f);
         _offZ = -(p.pos_z - _refZ) * depthGain * (flipZ ? -1f : 1f);
     }
 
@@ -255,8 +265,9 @@ public class PlayerActionController : MonoBehaviour
         bool stale = Time.time - _lastPacketTime > staleTimeout;
         float off = transform.position.x - _origin.x;
         float ago = Time.time - _lastEventTime;
+        string latStr = (receiver != null && receiver.PipelineLatencyMs > 0f) ? $" (~{receiver.PipelineLatencyMs:F0} ms)" : "";
         _hudText =
-            (stale ? "UDP: MẤT TÍN HIỆU (chạy action_server.py chưa?)" : $"UDP: {_pktRate:F0} gói/s") +
+            (stale ? "UDP: MẤT TÍN HIỆU (chạy action_server.py chưa?)" : $"UDP: {_pktRate:F0} gói/s{latStr}") +
             $"   Người: {(_lastHasPose ? "có" : "KHÔNG THẤY")}" +
             (useAbsolutePosition ? $"   Căn mốc: {(IsCalibrated ? "xong" : "đang căn...")}" : "") +
             $"\nLệch ngang: {off:+0.00;-0.00} m   Cúi: {(IsCrouching ? "CÓ" : "không")}   Trên không: {(IsGrounded ? "không" : "CÓ")}" +

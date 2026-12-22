@@ -19,8 +19,11 @@
 using System;
 using System.Collections;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Networking;
@@ -48,7 +51,10 @@ public class SongSelector : MonoBehaviour
     [Header("Nhạc")]
     [Tooltip("Để trống = thư mục 'Songs' nằm cạnh thư mục Assets")]
     public string songsFolder = "";
+    [Tooltip("Lưu cache beatmap theo (tên file + kích thước + thời gian sửa + độ khó) để chọn lại bài cũ mở ngay lập tức")]
+    public bool useBeatmapCache = true;
 
+    private const string CacheVersion = "v3_cbm";
     private enum State { Menu, Analyzing, LoadingAudio, Error, Playing }
     private State _state = State.Menu;
 
@@ -56,11 +62,27 @@ public class SongSelector : MonoBehaviour
     private static readonly string[] DifficultyNames = { "easy", "normal", "hard" };
     private static readonly string[] DifficultyLabels = { "Dễ", "Vừa", "Khó" };
 
-    // Danh sách bài + ô nhập đường dẫn
-    private string[] _songFiles = new string[0];
+    private struct SongEntry
+    {
+        public string Path;
+        public string FileName;
+        public string DisplayName;
+        public string ButtonLabel;
+        public long BestScore;
+        public bool HasBundled;
+        public bool HasCached;
+    }
+
+    // Danh sách bài trong kho + tìm kiếm + ô nhập đường dẫn
+    private SongEntry[] _entries = new SongEntry[0];
     private Vector2 _scroll;
+    private string _searchQuery = "";
     private string _typedPath = "";
     private int _difficultyIndex = 1;
+    private string _noticeText = "";
+    private float _noticeUntil;
+    private string _confirmDeletePath = null;
+    private float _confirmDeleteUntil;
 
     // Tiến trình phân tích
     private Process _proc;
@@ -71,6 +93,9 @@ public class SongSelector : MonoBehaviour
     private string _stageText = "";
     private string _audioPath;
     private string _beatmapPath;
+    private string _pendingCachePath;
+    private string _pendingBundledPath;
+    private bool _forceReanalyze;
 
     // Kết quả / lỗi
     private string _errorMessage = "";
@@ -79,7 +104,7 @@ public class SongSelector : MonoBehaviour
     private string _lastSongName = "";
 
     // Style IMGUI
-    private GUIStyle _label, _title, _button, _field, _small;
+    private GUIStyle _label, _title, _button, _centerButton, _field, _small, _noticeStyle;
 
     void Start()
     {
@@ -161,24 +186,383 @@ public class SongSelector : MonoBehaviour
     {
         try
         {
-            var list = new System.Collections.Generic.List<string>();
+            if (!Directory.Exists(songsFolder)) Directory.CreateDirectory(songsFolder);
+            var files = new List<string>();
             foreach (var f in Directory.GetFiles(songsFolder))
             {
                 string ext = Path.GetExtension(f).ToLowerInvariant();
-                if (Array.IndexOf(AllowedExt, ext) >= 0) list.Add(f);
+                if (Array.IndexOf(AllowedExt, ext) >= 0) files.Add(f);
             }
-            list.Sort(StringComparer.OrdinalIgnoreCase);
-            _songFiles = list.ToArray();
+            files.Sort(StringComparer.OrdinalIgnoreCase);
+
+            string difficulty = DifficultyNames[_difficultyIndex];
+            var entries = new SongEntry[files.Count];
+            for (int i = 0; i < files.Count; i++)
+            {
+                string f = files[i];
+                string fileName = Path.GetFileName(f);
+                string displayName = Path.GetFileNameWithoutExtension(f);
+                string extLabel = Path.GetExtension(f).TrimStart('.').ToUpperInvariant();
+                long best = ScoreManager.GetHighScore($"{fileName}|{difficulty}");
+                bool bundled = FindBundledBeatmap(f, difficulty) != null;
+                bool cached = !bundled && useBeatmapCache && FileExistsNonEmpty(GetCachePath(f, difficulty));
+
+                var sb = new StringBuilder();
+                sb.Append("▶  ").Append(displayName).Append("  (").Append(extLabel).Append(')');
+                if (bundled) sb.Append("  [Sẵn]");
+                else if (cached) sb.Append("  [Cache]");
+                if (best > 0) sb.Append("   ★ ").Append(best.ToString("N0"));
+
+                entries[i] = new SongEntry
+                {
+                    Path = f,
+                    FileName = fileName,
+                    DisplayName = displayName,
+                    ButtonLabel = sb.ToString(),
+                    BestScore = best,
+                    HasBundled = bundled,
+                    HasCached = cached,
+                };
+            }
+            _entries = entries;
         }
         catch (Exception e)
         {
             Debug.LogWarning($"[SongSelector] Không đọc được thư mục nhạc: {e.Message}");
-            _songFiles = new string[0];
+            _entries = new SongEntry[0];
         }
     }
 
+    static bool FileExistsNonEmpty(string path)
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+        try { return new FileInfo(path).Length > 10; }
+        catch { return false; }
+    }
+
+    // Tìm beatmap dựng sẵn đi kèm bài nhạc (đặt cạnh file nhạc hoặc trong thư mục con Beatmaps/).
+    // Ưu tiên định dạng nén .cbm (CBM1), sau đó tới .json (tương thích ngược).
+    static string FindBundledBeatmap(string audioPath, string difficulty)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(audioPath);
+            if (string.IsNullOrEmpty(dir)) return null;
+            string stem = Path.GetFileNameWithoutExtension(audioPath);
+            string sub = Path.Combine(dir, "Beatmaps");
+
+            string[] exact =
+            {
+                Path.Combine(dir, $"{stem}_{difficulty}_beatmap.cbm"),
+                Path.Combine(dir, $"{stem}_{difficulty}.cbm"),
+                Path.Combine(sub, $"{stem}_{difficulty}_beatmap.cbm"),
+                Path.Combine(sub, $"{stem}_{difficulty}.cbm"),
+                Path.Combine(dir, $"{stem}_{difficulty}_beatmap.json"),
+                Path.Combine(dir, $"{stem}_{difficulty}.json"),
+                Path.Combine(sub, $"{stem}_{difficulty}_beatmap.json"),
+                Path.Combine(sub, $"{stem}_{difficulty}.json"),
+            };
+            foreach (var c in exact)
+                if (FileExistsNonEmpty(c)) return c;
+
+            string[] generic =
+            {
+                Path.Combine(dir, $"{stem}_beatmap.cbm"),
+                Path.Combine(sub, $"{stem}_beatmap.cbm"),
+                Path.Combine(dir, $"{stem}_beatmap.json"),
+                Path.Combine(sub, $"{stem}_beatmap.json"),
+            };
+            foreach (var c in generic)
+                if (FileExistsNonEmpty(c) && BeatmapCodec.HeaderMatchesDifficulty(c, difficulty)) return c;
+        }
+        catch { }
+        return null;
+    }
+
+    void ShowNotice(string msg, float duration = 4.5f)
+    {
+        _noticeText = msg;
+        _noticeUntil = Time.realtimeSinceStartup + duration;
+    }
+
+    // Chép 1 file nhạc (và beatmap đi kèm nếu có) vào thư mục kho Songs.
+    bool ImportToLibrary(string sourcePath)
+    {
+        sourcePath = (sourcePath ?? "").Trim().Trim('"');
+        if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
+        {
+            ShowNotice("Không tìm thấy file nhạc để thêm vào kho.");
+            return false;
+        }
+        sourcePath = Path.GetFullPath(sourcePath);
+        string ext = Path.GetExtension(sourcePath).ToLowerInvariant();
+        if (Array.IndexOf(AllowedExt, ext) < 0)
+        {
+            ShowNotice("Chỉ hỗ trợ file .wav, .mp3, .ogg.");
+            return false;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(songsFolder);
+            string baseName = Path.GetFileName(sourcePath);
+            string stem = Path.GetFileNameWithoutExtension(sourcePath);
+            string dst = Path.GetFullPath(Path.Combine(songsFolder, baseName));
+
+            if (string.Equals(sourcePath, dst, StringComparison.OrdinalIgnoreCase))
+            {
+                ShowNotice($"'{baseName}' đã có sẵn trong kho Songs.");
+                RefreshSongs();
+                return true;
+            }
+
+            // Nếu trùng tên file khác đã tồn tại, tự thêm hậu tố (2), (3)... để không ghi đè mất bài cũ
+            int suffix = 2;
+            string finalStem = stem;
+            while (File.Exists(dst))
+            {
+                finalStem = $"{stem} ({suffix++})";
+                dst = Path.Combine(songsFolder, finalStem + ext);
+            }
+            File.Copy(sourcePath, dst, false);
+
+            // Chép kèm các file beatmap dựng sẵn (.cbm / .json) nằm cùng thư mục nguồn (nếu có)
+            string srcDir = Path.GetDirectoryName(sourcePath);
+            if (!string.IsNullOrEmpty(srcDir))
+            {
+                string[] bmExts = { ".cbm", ".json" };
+                foreach (var bmExt in bmExts)
+                {
+                    foreach (var diff in DifficultyNames)
+                    {
+                        foreach (var pat in new[] { $"{stem}_{diff}_beatmap{bmExt}", $"{stem}_{diff}{bmExt}" })
+                        {
+                            string bmSrc = Path.Combine(srcDir, pat);
+                            if (File.Exists(bmSrc))
+                            {
+                                string bmDstName = pat.StartsWith(stem, StringComparison.OrdinalIgnoreCase)
+                                    ? finalStem + pat.Substring(stem.Length)
+                                    : pat;
+                                File.Copy(bmSrc, Path.Combine(songsFolder, bmDstName), true);
+                            }
+                        }
+                    }
+                    string genSrc = Path.Combine(srcDir, $"{stem}_beatmap{bmExt}");
+                    if (File.Exists(genSrc))
+                        File.Copy(genSrc, Path.Combine(songsFolder, $"{finalStem}_beatmap{bmExt}"), true);
+                }
+            }
+
+            RefreshSongs();
+            ShowNotice($"Đã thêm '{Path.GetFileName(dst)}' vào kho Songs.");
+            Debug.Log($"[SongSelector] Đã nhập bài vào kho: {dst}");
+            return true;
+        }
+        catch (Exception e)
+        {
+            ShowNotice($"Không thêm được vào kho: {e.Message}");
+            Debug.LogWarning($"[SongSelector] Lỗi thêm bài vào kho: {e.Message}");
+            return false;
+        }
+    }
+
+    void DeleteFromLibrary(string songPath)
+    {
+        try
+        {
+            string name = Path.GetFileName(songPath);
+            string dir = Path.GetDirectoryName(songPath);
+            string stem = Path.GetFileNameWithoutExtension(songPath);
+            if (File.Exists(songPath)) File.Delete(songPath);
+
+            // Xoá luôn beatmap dựng sẵn đi kèm bài này (nếu có) để tránh file mồ côi gây nhầm khi thêm bài trùng tên sau này
+            if (!string.IsNullOrEmpty(dir) && !string.IsNullOrEmpty(stem))
+            {
+                string[] dirs = { dir, Path.Combine(dir, "Beatmaps") };
+                string[] bmExts = { ".cbm", ".json" };
+                foreach (var d in dirs)
+                {
+                    if (!Directory.Exists(d)) continue;
+                    foreach (var bmExt in bmExts)
+                    {
+                        string gen = Path.Combine(d, $"{stem}_beatmap{bmExt}");
+                        if (File.Exists(gen)) File.Delete(gen);
+                        foreach (var diff in DifficultyNames)
+                        {
+                            foreach (var pat in new[] { $"{stem}_{diff}_beatmap{bmExt}", $"{stem}_{diff}{bmExt}" })
+                            {
+                                string p = Path.Combine(d, pat);
+                                if (File.Exists(p)) File.Delete(p);
+                            }
+                        }
+                    }
+                }
+            }
+
+            _confirmDeletePath = null;
+            RefreshSongs();
+            ShowNotice($"Đã xoá '{name}' khỏi kho Songs.");
+            Debug.Log($"[SongSelector] Đã xoá bài khỏi kho: {songPath}");
+        }
+        catch (Exception e)
+        {
+            ShowNotice($"Không xoá được bài: {e.Message}");
+            Debug.LogWarning($"[SongSelector] Lỗi xoá bài: {e.Message}");
+        }
+    }
+
+    void OpenSongsFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(songsFolder);
+            Process.Start(new ProcessStartInfo { FileName = songsFolder, UseShellExecute = true });
+        }
+        catch (Exception e)
+        {
+            ShowNotice($"Không mở được thư mục: {e.Message}");
+        }
+    }
+
+    void BrowseAndImportSong()
+    {
+        string picked = PickAudioFile();
+        if (!string.IsNullOrEmpty(picked))
+            ImportToLibrary(picked);
+    }
+
+    static string PickAudioFile()
+    {
+#if UNITY_EDITOR
+        return UnityEditor.EditorUtility.OpenFilePanelWithFilters(
+            "Chọn file nhạc thêm vào kho Songs", "", new[] { "File nhạc", "wav,mp3,ogg" });
+#elif UNITY_STANDALONE_WIN
+        return Win32OpenAudioDialog();
+#else
+        return null;
+#endif
+    }
+
+#if !UNITY_EDITOR && UNITY_STANDALONE_WIN
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct OpenFileName
+    {
+        public int lStructSize;
+        public IntPtr hwndOwner;
+        public IntPtr hInstance;
+        public string lpstrFilter;
+        public string lpstrCustomFilter;
+        public int nMaxCustFilter;
+        public int nFilterIndex;
+        public IntPtr lpstrFile;
+        public int nMaxFile;
+        public string lpstrFileTitle;
+        public int nMaxFileTitle;
+        public string lpstrInitialDir;
+        public string lpstrTitle;
+        public int Flags;
+        public short nFileOffset;
+        public short nFileExtension;
+        public string lpstrDefExt;
+        public IntPtr lCustData;
+        public IntPtr lpfnHook;
+        public string lpTemplateName;
+        public IntPtr pvReserved;
+        public int dwReserved;
+        public int flagsEx;
+    }
+
+    [DllImport("comdlg32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool GetOpenFileNameW(ref OpenFileName ofn);
+
+    static string Win32OpenAudioDialog()
+    {
+        const int MaxChars = 4096;
+        const int OFN_PATHMUSTEXIST = 0x00000800;
+        const int OFN_FILEMUSTEXIST = 0x00001000;
+        const int OFN_NOCHANGEDIR = 0x00000008;
+        const int OFN_EXPLORER = 0x00080000;
+
+        IntPtr buf = Marshal.AllocHGlobal(MaxChars * 2);
+        try
+        {
+            Marshal.WriteInt16(buf, 0, 0);
+            var ofn = new OpenFileName
+            {
+                lStructSize = Marshal.SizeOf(typeof(OpenFileName)),
+                lpstrFilter = "File nhạc (*.wav;*.mp3;*.ogg)\0*.wav;*.mp3;*.ogg\0Tất cả (*.*)\0*.*\0\0",
+                lpstrFile = buf,
+                nMaxFile = MaxChars,
+                lpstrTitle = "Chọn file nhạc thêm vào kho Songs",
+                Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            };
+            if (GetOpenFileNameW(ref ofn))
+                return Marshal.PtrToStringUni(buf);
+            return null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+#endif
+
+    string CacheDir()
+    {
+        return Path.Combine(Application.persistentDataPath, "BeatmapCache");
+    }
+
+    string GetCachePath(string audioPath, string difficulty)
+    {
+        try
+        {
+            var fi = new FileInfo(audioPath);
+            string key = $"{CacheVersion}|{fi.Name}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}|{difficulty}";
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(key));
+                var sb = new StringBuilder(32);
+                for (int i = 0; i < 16; i++) sb.Append(hash[i].ToString("x2"));
+                return Path.Combine(CacheDir(), sb.ToString() + ".cbm");
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    void ClearCache()
+    {
+        try
+        {
+            string dir = CacheDir();
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            RefreshSongs();
+            ShowNotice("Đã xoá toàn bộ cache beatmap.");
+            Debug.Log("[SongSelector] Đã xoá toàn bộ cache beatmap.");
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning($"[SongSelector] Không xoá được cache: {e.Message}");
+        }
+    }
+
+    bool IsInsideSongsFolder(string filePath)
+    {
+        try
+        {
+            string dir = Path.GetFullPath(Path.GetDirectoryName(filePath) ?? "")
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string root = Path.GetFullPath(songsFolder)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return string.Equals(dir, root, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
     // ------------------------------------------------------------------
-    //  Bước 1: chạy Python tách nhịp
+    //  Bước 1: chạy Python tách nhịp (hoặc đọc ngay từ beatmap sẵn / cache)
     // ------------------------------------------------------------------
     void BeginAnalysis(string audioPath)
     {
@@ -189,9 +573,47 @@ public class SongSelector : MonoBehaviour
         scriptPath = (scriptPath ?? "").Trim().Trim('"');
 
         if (!File.Exists(audioPath)) { Fail($"Không tìm thấy file:\n{audioPath}"); return; }
+        // Chuẩn hoá sang đường dẫn tuyệt đối để new Uri(...) không ném UriFormatException nếu người dùng nhập đường dẫn tương đối
+        audioPath = Path.GetFullPath(audioPath);
 
         string ext = Path.GetExtension(audioPath).ToLowerInvariant();
         if (Array.IndexOf(AllowedExt, ext) < 0) { Fail("Chỉ hỗ trợ file .wav, .mp3, .ogg"); return; }
+
+        string difficulty = DifficultyNames[_difficultyIndex];
+        string bundledPath = FindBundledBeatmap(audioPath, difficulty);
+        string cachePath = useBeatmapCache ? GetCachePath(audioPath, difficulty) : null;
+        bool bypassCache = _forceReanalyze;
+        _forceReanalyze = false;
+
+        // Ưu tiên 1: beatmap dựng sẵn nằm cạnh bài nhạc trong kho Songs
+        if (!bypassCache && !string.IsNullOrEmpty(bundledPath))
+        {
+            conductor.Stop();
+            _audioPath = audioPath;
+            _lastSongName = Path.GetFileNameWithoutExtension(audioPath);
+            _beatmapPath = bundledPath;
+            _pendingCachePath = null;
+            _pendingBundledPath = null;
+            _state = State.LoadingAudio;
+            Debug.Log($"[SongSelector] Dùng beatmap dựng sẵn: {bundledPath}");
+            StartCoroutine(LoadAndPlay());
+            return;
+        }
+
+        // Ưu tiên 2: beatmap đã phân tích và lưu trong cache
+        if (!bypassCache && FileExistsNonEmpty(cachePath))
+        {
+            conductor.Stop();
+            _audioPath = audioPath;
+            _lastSongName = Path.GetFileNameWithoutExtension(audioPath);
+            _beatmapPath = cachePath;
+            _pendingCachePath = null;
+            _pendingBundledPath = null;
+            _state = State.LoadingAudio;
+            Debug.Log($"[SongSelector] Dùng beatmap cache: {cachePath}");
+            StartCoroutine(LoadAndPlay());
+            return;
+        }
 
         // Bản build: GameTools.exe beatmap ... ; Editor: python (venv) beatmap_generator.py ...
         string toolExe, toolPrefix, toolDir, toolError;
@@ -204,7 +626,12 @@ public class SongSelector : MonoBehaviour
         conductor.Stop();
         _audioPath = audioPath;
         _lastSongName = Path.GetFileNameWithoutExtension(audioPath);
-        _beatmapPath = Path.Combine(Application.temporaryCachePath, "beatmap_current.json");
+        _beatmapPath = Path.Combine(Application.temporaryCachePath, "beatmap_current.cbm");
+        _pendingCachePath = cachePath;
+        // Nếu bài nằm trong kho Songs -> lưu thẳng bản nén .cbm vào Songs/Beatmaps/ để dùng lâu dài & tự đóng gói khi Build
+        _pendingBundledPath = IsInsideSongsFolder(audioPath)
+            ? Path.Combine(songsFolder, "Beatmaps", $"{_lastSongName}_{difficulty}.cbm")
+            : null;
         try { if (File.Exists(_beatmapPath)) File.Delete(_beatmapPath); } catch { }
 
         // Xả hàng đợi cũ
@@ -212,7 +639,7 @@ public class SongSelector : MonoBehaviour
         while (_outLines.TryDequeue(out dummy)) { }
         lock (_errLock) { _errText.Length = 0; }
 
-        string args = $"{toolPrefix} \"{audioPath}\" -o \"{_beatmapPath}\" --difficulty {DifficultyNames[_difficultyIndex]}";
+        string args = $"{toolPrefix} \"{audioPath}\" -o \"{_beatmapPath}\" --format cbm --difficulty {difficulty}";
 
         var psi = new ProcessStartInfo
         {
@@ -343,6 +770,7 @@ public class SongSelector : MonoBehaviour
 
         if (clip == null || clip.length <= 0f)
         {
+            if (clip != null) Destroy(clip);
             Fail("File nhạc rỗng hoặc Unity không giải mã được định dạng này. Thử đổi sang .wav hoặc .ogg.");
             yield break;
         }
@@ -352,21 +780,71 @@ public class SongSelector : MonoBehaviour
         // (không đặt yield trong khối catch: C# không cho phép một số dạng yield ở đó)
         Beatmap map = null;
         string mapError = null;
-        try { map = JsonUtility.FromJson<Beatmap>(File.ReadAllText(_beatmapPath, Encoding.UTF8)); }
+        try { map = BeatmapCodec.LoadFile(_beatmapPath); }
         catch (Exception e) { mapError = e.Message; }
 
         if (mapError != null)
         {
+            Destroy(clip);
+            // Nếu file cache bị hỏng thì tự xoá để lần chọn sau tự phân tích lại
+            try
+            {
+                if (!string.IsNullOrEmpty(_beatmapPath) &&
+                    _beatmapPath.StartsWith(CacheDir(), StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(_beatmapPath))
+                {
+                    File.Delete(_beatmapPath);
+                }
+            }
+            catch { }
             Fail($"Không đọc được beatmap: {mapError}");
             yield break;
         }
 
         if (map == null || map.obstacles == null || map.obstacles.Length == 0)
         {
+            Destroy(clip);
             Fail("Beatmap rỗng: không sinh được vật cản nào (bài quá ngắn hoặc không dò được nhịp).");
             yield break;
         }
 
+        // Lưu vào kho Songs/Beatmaps/<tên>_<độ_khó>.cbm cho bài thuộc kho Songs (nhẹ ~1 KB, tự đóng gói khi Build)
+        if (!string.IsNullOrEmpty(_pendingBundledPath) && File.Exists(_beatmapPath))
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_pendingBundledPath));
+                File.Copy(_beatmapPath, _pendingBundledPath, true);
+                Debug.Log($"[SongSelector] Đã lưu beatmap nén vào kho: {_pendingBundledPath}");
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[SongSelector] Không lưu được beatmap vào Songs/Beatmaps: {e.Message}");
+            }
+            _pendingBundledPath = null;
+        }
+
+        // Lưu vào cache sau khi đã xác thực beatmap hợp lệ
+        if (useBeatmapCache && !string.IsNullOrEmpty(_pendingCachePath) && File.Exists(_beatmapPath))
+        {
+            try
+            {
+                Directory.CreateDirectory(CacheDir());
+                File.Copy(_beatmapPath, _pendingCachePath, true);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[SongSelector] Không lưu được cache beatmap: {e.Message}");
+            }
+            _pendingCachePath = null;
+        }
+
+        // Giải phóng AudioClip của bài trước để không rò rỉ bộ nhớ unmanaged khi đổi nhiều bài
+        if (_lastClip != null && _lastClip != clip)
+        {
+            if (conductor != null && conductor.music == _lastClip) conductor.music = null;
+            Destroy(_lastClip);
+        }
         _lastClip = clip;
         _lastMap = map;
         if (conductor.StartWith(clip, map)) _state = State.Playing;
@@ -390,6 +868,11 @@ public class SongSelector : MonoBehaviour
     void OnDestroy()
     {
         KillProcess();
+        if (_lastClip != null)
+        {
+            Destroy(_lastClip);
+            _lastClip = null;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -398,13 +881,16 @@ public class SongSelector : MonoBehaviour
     void EnsureStyles()
     {
         if (_label != null) return;
-        _label = new GUIStyle(GUI.skin.label) { fontSize = 20, wordWrap = true };
+        _label = new GUIStyle(GUI.skin.label) { fontSize = 19, wordWrap = true };
         _label.normal.textColor = Color.white;
-        _title = new GUIStyle(_label) { fontSize = 30, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
-        _small = new GUIStyle(_label) { fontSize = 15 };
+        _title = new GUIStyle(_label) { fontSize = 28, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
+        _small = new GUIStyle(_label) { fontSize = 14 };
         _small.normal.textColor = new Color(0.8f, 0.8f, 0.8f);
-        _button = new GUIStyle(GUI.skin.button) { fontSize = 20, alignment = TextAnchor.MiddleLeft };
-        _field = new GUIStyle(GUI.skin.textField) { fontSize = 18 };
+        _noticeStyle = new GUIStyle(_small) { fontStyle = FontStyle.Bold };
+        _noticeStyle.normal.textColor = new Color(0.45f, 1f, 0.65f);
+        _button = new GUIStyle(GUI.skin.button) { fontSize = 18, alignment = TextAnchor.MiddleLeft, clipping = TextClipping.Clip, wordWrap = false };
+        _centerButton = new GUIStyle(_button) { alignment = TextAnchor.MiddleCenter };
+        _field = new GUIStyle(GUI.skin.textField) { fontSize = 17, clipping = TextClipping.Clip, wordWrap = false };
     }
 
     void OnGUI()
@@ -422,18 +908,19 @@ public class SongSelector : MonoBehaviour
             return;
         }
 
-        float w = Mathf.Min(760f, Screen.width - 40f);
-        float h = Mathf.Min(740f, Screen.height - 40f);
+        float w = Mathf.Min(820f, Screen.width - 36f);
+        float h = Mathf.Min(760f, Screen.height - 30f);
         var rect = new Rect((Screen.width - w) / 2f, (Screen.height - h) / 2f, w, h);
 
-        GUI.color = new Color(0f, 0f, 0f, 0.82f);
+        GUI.color = new Color(0f, 0f, 0f, 0.84f);
         GUI.DrawTexture(rect, Texture2D.whiteTexture);
         GUI.color = Color.white;
 
-        GUILayout.BeginArea(new Rect(rect.x + 20, rect.y + 15, rect.width - 40, rect.height - 30));
+        float areaW = rect.width - 36f;
+        GUILayout.BeginArea(new Rect(rect.x + 18, rect.y + 12, areaW, rect.height - 24));
         switch (_state)
         {
-            case State.Menu: DrawMenu(); break;
+            case State.Menu: DrawMenu(areaW); break;
             case State.Analyzing: DrawAnalyzing(); break;
             case State.LoadingAudio: GUILayout.Label("Đang nạp nhạc vào Unity...", _title); break;
             case State.Error: DrawError(); break;
@@ -441,47 +928,124 @@ public class SongSelector : MonoBehaviour
         GUILayout.EndArea();
     }
 
-    void DrawMenu()
+    void DrawMenu(float areaW)
     {
-        GUILayout.Label("CHỌN BÀI HÁT", _title);
-        GUILayout.Space(8);
+        GUILayout.Label("KHO NHẠC & CHỌN BÀI HÁT", _title);
+        GUILayout.Space(6);
 
         GUILayout.BeginHorizontal();
-        GUILayout.Label("Độ khó:", _label, GUILayout.Width(90));
-        _difficultyIndex = GUILayout.Toolbar(_difficultyIndex, DifficultyLabels, _button, GUILayout.Height(36));
-        GUILayout.EndHorizontal();
-        GUILayout.Space(8);
-
-        GUILayout.BeginHorizontal();
-        GUILayout.Label("Bài trong thư mục Songs:", _label);
-        if (GUILayout.Button("Làm mới", _button, GUILayout.Width(110), GUILayout.Height(32))) RefreshSongs();
-        GUILayout.EndHorizontal();
-        GUILayout.Label(songsFolder, _small);
-
-        _scroll = GUILayout.BeginScrollView(_scroll, GUILayout.Height(220));
-        if (_songFiles.Length == 0)
-            GUILayout.Label("(Chưa có bài nào. Chép file .wav/.mp3/.ogg vào thư mục trên rồi bấm Làm mới)", _small);
-        foreach (var f in _songFiles)
+        GUILayout.Label("Độ khó:", _label, GUILayout.Width(80));
+        int newDiff = GUILayout.Toolbar(_difficultyIndex, DifficultyLabels, _centerButton, GUILayout.Height(34));
+        if (newDiff != _difficultyIndex)
         {
-            if (GUILayout.Button("▶  " + Path.GetFileName(f), _button, GUILayout.Height(36)))
-                BeginAnalysis(f);
+            _difficultyIndex = newDiff;
+            RefreshSongs();   // cập nhật lại kỷ lục và trạng thái [Sẵn]/[Cache] theo độ khó mới
+        }
+        GUILayout.EndHorizontal();
+
+        if (useBeatmapCache)
+        {
+            GUILayout.BeginHorizontal();
+            _forceReanalyze = GUILayout.Toggle(_forceReanalyze, " Bỏ qua cache/beatmap sẵn (phân tích lại lần chọn kế tiếp)", _small);
+            if (GUILayout.Button("Xoá cache", _centerButton, GUILayout.Width(110), GUILayout.Height(26)))
+                ClearCache();
+            GUILayout.EndHorizontal();
+        }
+        GUILayout.Space(4);
+
+        // Thanh tiêu đề kho lưu trữ + các nút quản lý kho
+        GUILayout.BeginHorizontal();
+        GUILayout.Label($"Kho nhạc Songs ({_entries.Length} bài):", _label);
+#if UNITY_EDITOR || UNITY_STANDALONE_WIN
+        if (GUILayout.Button("＋ Thêm bài...", _centerButton, GUILayout.Width(145), GUILayout.Height(30)))
+            BrowseAndImportSong();
+#endif
+        if (GUILayout.Button("Mở thư mục", _centerButton, GUILayout.Width(120), GUILayout.Height(30)))
+            OpenSongsFolder();
+        if (GUILayout.Button("Làm mới", _centerButton, GUILayout.Width(95), GUILayout.Height(30)))
+            RefreshSongs();
+        GUILayout.EndHorizontal();
+
+        // Ô tìm kiếm nhanh trong kho nhạc (khoá chiều rộng để chữ dài không đẩy nút xoá ra ngoài)
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("Tìm:", _small, GUILayout.Width(38));
+        bool hasSearch = !string.IsNullOrEmpty(_searchQuery);
+        float searchW = Mathf.Max(120f, areaW - (hasSearch ? 88f : 50f));
+        _searchQuery = GUILayout.TextField(_searchQuery, _field, GUILayout.Width(searchW), GUILayout.Height(28));
+        if (hasSearch && GUILayout.Button("✕", _centerButton, GUILayout.Width(32), GUILayout.Height(28)))
+            _searchQuery = "";
+        GUILayout.EndHorizontal();
+
+        if (!string.IsNullOrEmpty(_noticeText) && Time.realtimeSinceStartup < _noticeUntil)
+            GUILayout.Label(_noticeText, _noticeStyle);
+
+        if (_confirmDeletePath != null && Time.realtimeSinceStartup > _confirmDeleteUntil)
+            _confirmDeletePath = null;
+
+        string pendingDelete = null;
+        string pendingPlay = null;
+        _scroll = GUILayout.BeginScrollView(_scroll, GUILayout.ExpandHeight(true), GUILayout.MinHeight(130));
+        if (_entries.Length == 0)
+        {
+            GUILayout.Label($"(Kho nhạc đang trống. Bấm '＋ Thêm bài...' hoặc chép file .wav/.mp3/.ogg vào:\n{songsFolder})", _small);
+        }
+        else
+        {
+            string q = (_searchQuery ?? "").Trim();
+            int shown = 0;
+            for (int i = 0; i < _entries.Length; i++)
+            {
+                var entry = _entries[i];
+                if (q.Length > 0 && entry.DisplayName.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+                shown++;
+                GUILayout.BeginHorizontal();
+                bool confirming = string.Equals(_confirmDeletePath, entry.Path, StringComparison.OrdinalIgnoreCase);
+                float delW = confirming ? 68f : 36f;
+                float songBtnW = Mathf.Max(160f, areaW - delW - 36f);
+                if (GUILayout.Button(entry.ButtonLabel, _button, GUILayout.Width(songBtnW), GUILayout.Height(34)))
+                {
+                    _confirmDeletePath = null;
+                    pendingPlay = entry.Path;
+                }
+                if (GUILayout.Button(confirming ? "Xoá?" : "✕", _centerButton, GUILayout.Width(delW), GUILayout.Height(34)))
+                {
+                    if (confirming)
+                        pendingDelete = entry.Path;
+                    else
+                    {
+                        _confirmDeletePath = entry.Path;
+                        _confirmDeleteUntil = Time.realtimeSinceStartup + 4f;
+                    }
+                }
+                GUILayout.EndHorizontal();
+            }
+            if (shown == 0)
+                GUILayout.Label($"Không tìm thấy bài nào khớp '{q}'.", _small);
         }
         GUILayout.EndScrollView();
 
-        GUILayout.Space(8);
-        GUILayout.Label("Hoặc dán đường dẫn file nhạc bất kỳ:", _label);
+        if (pendingDelete != null) DeleteFromLibrary(pendingDelete);
+        else if (pendingPlay != null) BeginAnalysis(pendingPlay);
+
+        GUILayout.Space(6);
+        GUILayout.Label("Hoặc dán đường dẫn file nhạc bất kỳ:", _small);
         GUILayout.BeginHorizontal();
-        _typedPath = GUILayout.TextField(_typedPath, _field, GUILayout.Height(34));
-        if (GUILayout.Button("Phân tích & chơi", _button, GUILayout.Width(190), GUILayout.Height(34)))
+        // Khoá chiều rộng ô nhập theo vùng khả dụng để đường dẫn dài không đẩy 2 nút bên phải ra khỏi màn hình
+        float pathFieldW = Mathf.Max(120f, areaW - 258f);
+        _typedPath = GUILayout.TextField(_typedPath, _field, GUILayout.Width(pathFieldW), GUILayout.Height(32));
+        if (GUILayout.Button("Lưu vào kho", _centerButton, GUILayout.Width(125), GUILayout.Height(32)))
+            ImportToLibrary(_typedPath);
+        if (GUILayout.Button("Chơi ngay", _centerButton, GUILayout.Width(115), GUILayout.Height(32)))
             BeginAnalysis(_typedPath);
         GUILayout.EndHorizontal();
 
-        GUILayout.Space(10);
+        GUILayout.Space(8);
         GUILayout.BeginHorizontal();
-        if (player != null && GUILayout.Button("Căn lại vị trí đứng", _button, GUILayout.Height(34)))
+        if (player != null && GUILayout.Button("Căn lại vị trí đứng", _centerButton, GUILayout.Height(32)))
             player.Recalibrate();
         if (calibrator != null && conductor.spawner != null &&
-            GUILayout.Button($"Hiệu chỉnh độ trễ ({conductor.spawner.judgeLatency * 1000f:F0} ms)", _button, GUILayout.Height(34)))
+            GUILayout.Button($"Hiệu chỉnh độ trễ ({conductor.spawner.judgeLatency * 1000f:F0} ms)", _centerButton, GUILayout.Height(32)))
             calibrator.Begin();
         GUILayout.EndHorizontal();
         if (player != null)
@@ -489,11 +1053,11 @@ public class SongSelector : MonoBehaviour
 
         if (launcher != null)
         {
-            GUILayout.Space(6);
+            GUILayout.Space(4);
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"Camera {launcher.cameraIndex}: {launcher.StatusLine}", _label, GUILayout.Width(260));
-            if (GUILayout.Button("Đổi camera", _button, GUILayout.Height(32))) launcher.NextCamera();
-            if (GUILayout.Button(launcher.showCameraWindow ? "Ẩn cửa sổ camera" : "Xem camera", _button, GUILayout.Height(32)))
+            GUILayout.Label($"Camera {launcher.cameraIndex}: {launcher.StatusLine}", _small, GUILayout.Width(250));
+            if (GUILayout.Button("Đổi camera", _centerButton, GUILayout.Height(30))) launcher.NextCamera();
+            if (GUILayout.Button(launcher.showCameraWindow ? "Ẩn cửa sổ camera" : "Xem camera", _centerButton, GUILayout.Height(30)))
                 launcher.ToggleCameraWindow();
             GUILayout.EndHorizontal();
         }
@@ -550,6 +1114,7 @@ public class SongSelector : MonoBehaviour
     void BackToMenu()
     {
         conductor.Stop();
+        _confirmDeletePath = null;
         RefreshSongs();
         _state = State.Menu;
     }

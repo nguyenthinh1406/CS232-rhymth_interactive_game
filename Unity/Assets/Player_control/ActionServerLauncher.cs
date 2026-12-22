@@ -69,6 +69,7 @@ public class ActionServerLauncher : MonoBehaviour
 
     IEnumerator LaunchIfNoExternal()
     {
+        _startTime = Time.realtimeSinceStartup;
         State = Status.Starting;
         StageText = "Kiểm tra...";
         yield return new WaitForSecondsRealtime(0.8f);
@@ -165,6 +166,11 @@ public class ActionServerLauncher : MonoBehaviour
 
     public void NextCamera()
     {
+        if (State == Status.External)
+        {
+            Debug.LogWarning("[ActionServerLauncher] Đang dùng action_server chạy ngoài -> hãy đổi --cam ở cửa sổ đó thay vì chạy thêm tiến trình mới.");
+            return;
+        }
         cameraIndex = (cameraIndex + 1) % MaxCameras;
         PlayerPrefs.SetInt(PrefCam, cameraIndex);
         PlayerPrefs.Save();
@@ -173,6 +179,11 @@ public class ActionServerLauncher : MonoBehaviour
 
     public void ToggleCameraWindow()
     {
+        if (State == Status.External)
+        {
+            Debug.LogWarning("[ActionServerLauncher] Đang dùng action_server chạy ngoài -> không mở thêm tiến trình thứ hai trên cùng cổng UDP.");
+            return;
+        }
         showCameraWindow = !showCameraWindow;
         PlayerPrefs.SetInt(PrefShow, showCameraWindow ? 1 : 0);
         PlayerPrefs.Save();
@@ -208,7 +219,12 @@ public class ActionServerLauncher : MonoBehaviour
                 StageText = "Camera đã chạy, đang chờ dữ liệu...";
             }
             if (Time.realtimeSinceStartup - _startTime > startupTimeout)
-                SetFailed($"Quá {startupTimeout:F0} giây chưa nhận được dữ liệu từ camera.\n" + ErrorTail());
+            {
+                // Bắt buộc tắt tiến trình bị treo trước khi báo lỗi để không giữ khóa camera (zombie process)
+                string err = ErrorTail();
+                Stop();
+                SetFailed($"Quá {startupTimeout:F0} giây chưa nhận được dữ liệu từ camera.\n" + err);
+            }
         }
 
         if ((State == Status.Starting || State == Status.Running) && _proc != null)

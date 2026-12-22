@@ -14,6 +14,11 @@ public class ScoreManager : MonoBehaviour
 {
     public static ScoreManager Instance { get; private set; }
 
+    [Header("Âm thanh phản hồi (SFX)")]
+    [Tooltip("Phát âm thanh ngắn khi chấm PERFECT / GREAT / GOOD / MISS và khi đấm vỡ tường")]
+    public bool enableSfx = true;
+    [Range(0f, 1f)] public float sfxVolume = 0.55f;
+
     [Header("Kết quả (chỉ đọc)")]
     public long score;
     public int perfect, great, good;
@@ -33,8 +38,8 @@ public class ScoreManager : MonoBehaviour
         get
         {
             if (Total == 0) return "-";
+            if (great == 0 && good == 0 && misses == 0) return "SS";
             float a = Accuracy;
-            if (a >= 0.999f) return "SS";
             if (a >= 0.95f) return "S";
             if (a >= 0.90f) return "A";
             if (a >= 0.80f) return "B";
@@ -53,15 +58,107 @@ public class ScoreManager : MonoBehaviour
     private float _popupTime = -999f;
     private const float PopupDuration = 0.6f;
 
+    // Âm thanh phản hồi tổng hợp (không cần file âm thanh ngoài)
+    private AudioSource _sfxSource;
+    private AudioClip _sfxPerfect, _sfxGreat, _sfxGood, _sfxMiss, _sfxPunch;
+
     void Awake()
     {
         Instance = this;
+        InitSfx();
         RebuildText();
     }
 
     void OnDestroy()
     {
         if (Instance == this) Instance = null;
+        if (_sfxPerfect != null) Destroy(_sfxPerfect);
+        if (_sfxGreat != null) Destroy(_sfxGreat);
+        if (_sfxGood != null) Destroy(_sfxGood);
+        if (_sfxMiss != null) Destroy(_sfxMiss);
+        if (_sfxPunch != null) Destroy(_sfxPunch);
+    }
+
+    void InitSfx()
+    {
+        _sfxSource = gameObject.AddComponent<AudioSource>();
+        _sfxSource.playOnAwake = false;
+        _sfxSource.loop = false;
+
+        _sfxPerfect = BuildTone("sfx_perfect", 0.11f, 880f, 1320f, 38f, 0.75f);
+        _sfxGreat   = BuildTone("sfx_great",   0.09f, 660f, 0f,    42f, 0.70f);
+        _sfxGood    = BuildTone("sfx_good",    0.08f, 490f, 0f,    48f, 0.60f);
+        _sfxMiss    = BuildSweep("sfx_miss",   0.14f, 150f, 85f,   22f, 0.75f);
+        _sfxPunch   = BuildPunch("sfx_punch",  0.10f);
+    }
+
+    static AudioClip BuildTone(string name, float dur, float f1, float f2, float decay, float amp)
+    {
+        const int sr = 44100;
+        int n = Mathf.Max(1, (int)(dur * sr));
+        var data = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)sr;
+            float env = Mathf.Min(1f, t / 0.003f) * Mathf.Exp(-t * decay);
+            float s = Mathf.Sin(2f * Mathf.PI * f1 * t);
+            if (f2 > 0f) s = 0.65f * s + 0.35f * Mathf.Sin(2f * Mathf.PI * f2 * t);
+            data[i] = s * env * amp;
+        }
+        var clip = AudioClip.Create(name, n, 1, sr, false);
+        clip.SetData(data, 0);
+        return clip;
+    }
+
+    static AudioClip BuildSweep(string name, float dur, float fStart, float fEnd, float decay, float amp)
+    {
+        const int sr = 44100;
+        int n = Mathf.Max(1, (int)(dur * sr));
+        var data = new float[n];
+        float phase = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)sr;
+            float freq = Mathf.Lerp(fStart, fEnd, t / dur);
+            phase += 2f * Mathf.PI * freq / sr;
+            float env = Mathf.Min(1f, t / 0.004f) * Mathf.Exp(-t * decay);
+            data[i] = Mathf.Sin(phase) * env * amp;
+        }
+        var clip = AudioClip.Create(name, n, 1, sr, false);
+        clip.SetData(data, 0);
+        return clip;
+    }
+
+    static AudioClip BuildPunch(string name, float dur)
+    {
+        const int sr = 44100;
+        int n = Mathf.Max(1, (int)(dur * sr));
+        var data = new float[n];
+        uint seed = 0x12345678u;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)sr;
+            // Xorshift nhanh tạo tiếng va đập/vỡ tường giòn + tiếng trầm 120 Hz
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            float noise = ((seed & 0xFFFF) / 32768f) - 1f;
+            float thump = Mathf.Sin(2f * Mathf.PI * 120f * t) * Mathf.Exp(-t * 45f);
+            float crack = noise * Mathf.Exp(-t * 65f);
+            data[i] = Mathf.Clamp((0.55f * thump + 0.45f * crack) * 0.85f, -1f, 1f);
+        }
+        var clip = AudioClip.Create(name, n, 1, sr, false);
+        clip.SetData(data, 0);
+        return clip;
+    }
+
+    void PlaySfx(ObstacleType type, HitGrade grade)
+    {
+        if (!enableSfx || _sfxSource == null || sfxVolume <= 0f) return;
+        AudioClip c = grade == HitGrade.Perfect ? _sfxPerfect :
+                      grade == HitGrade.Great   ? _sfxGreat :
+                      grade == HitGrade.Good    ? _sfxGood : _sfxMiss;
+        if (c != null) _sfxSource.PlayOneShot(c, sfxVolume);
+        if (type == ObstacleType.PunchWall && grade != HitGrade.Miss && _sfxPunch != null)
+            _sfxSource.PlayOneShot(_sfxPunch, sfxVolume * 0.85f);
     }
 
     public void ResetScore()
@@ -115,7 +212,8 @@ public class ScoreManager : MonoBehaviour
             else if (grade == HitGrade.Great) great++;
             else good++;
             hits++;
-            score += (long)(BaseScore(grade) * (1f + Mathf.Min(combo, 100) / 25f));
+            // Phép tính số nguyên chính xác (300, 100, 50 đều chia hết cho 25), tránh sai số float32 cắt hụt 1 điểm
+            score += BaseScore(grade) * (25L + Mathf.Min(combo, 100)) / 25L;
             combo++;
             bestCombo = Mathf.Max(bestCombo, combo);
             lastResult = $"{grade.ToString().ToUpperInvariant()} - {type}";
@@ -128,6 +226,7 @@ public class ScoreManager : MonoBehaviour
         else
             _popupSub = reason ?? "";
         _popupTime = Time.unscaledTime;
+        PlaySfx(type, grade);
         RebuildText();
     }
 
@@ -137,12 +236,20 @@ public class ScoreManager : MonoBehaviour
         Report(type, success ? HitGrade.Great : HitGrade.Miss, float.NaN, null);
     }
 
-    // Gọi 1 lần khi hết bài. Trả về true nếu là kỷ lục mới; best = kỷ lục (sau khi cập nhật).
-    public bool FinalizeSong(string key, out long best)
+    // Đọc kỷ lục đã lưu cho 1 cặp (tên file nhạc | độ khó). Trả về 0 nếu chưa có.
+    public static long GetHighScore(string key)
     {
         string k = "hs_" + key;
         long old = 0;
         if (PlayerPrefs.HasKey(k)) long.TryParse(PlayerPrefs.GetString(k), out old);
+        return old;
+    }
+
+    // Gọi 1 lần khi hết bài. Trả về true nếu là kỷ lục mới; best = kỷ lục (sau khi cập nhật).
+    public bool FinalizeSong(string key, out long best)
+    {
+        string k = "hs_" + key;
+        long old = GetHighScore(key);
         bool isNew = score > old && Total > 0;
         if (isNew)
         {

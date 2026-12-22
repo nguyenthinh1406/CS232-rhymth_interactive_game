@@ -52,6 +52,8 @@ public class PoseRetargeter : MonoBehaviour
         [System.NonSerialized] public Transform t;
         [System.NonSerialized] public Quaternion restRotLocalToRoot; // xoay lúc nghỉ, tính trong hệ toạ độ của nhân vật
         [System.NonSerialized] public Vector3 restDirLocal;          // hướng xương->xương con lúc nghỉ, hệ toạ độ nhân vật
+        [System.NonSerialized] public Quaternion smoothedWorldRot;   // góc đã làm mượt (tránh Animator ghi đè trước LateUpdate)
+        [System.NonSerialized] public bool hasSmoothed;
         [System.NonSerialized] public bool valid;
     }
 
@@ -60,8 +62,19 @@ public class PoseRetargeter : MonoBehaviour
     private float[] _kpts;      // keypoint mới nhất (48 số = 12 khớp x [x,y,z,vis]), null nếu chưa có / mất người
     private bool _hasPose;
     private Quaternion _restRootRotation; // hướng ban đầu của nhân vật (T-pose), dùng làm mốc "0 độ"
-    private Vector3 _restForwardWorld;    // hướng vai lúc hiệu chỉnh (frame pose đầu tiên nhận được)
+    private Vector3 _restForwardWorld;    // hướng vai lúc hiệu chỉnh (trung bình nhiều frame)
+    private Vector3 _calForwardSum;
+    private int _calForwardCount;
+    private float _calForwardStart;
     private bool _rootCalibrated;
+
+    public void RecalibrateRoot()
+    {
+        _rootCalibrated = false;
+        _calForwardSum = Vector3.zero;
+        _calForwardCount = 0;
+        transform.rotation = _restRootRotation;
+    }
 
     void Awake()
     {
@@ -154,13 +167,26 @@ public class PoseRetargeter : MonoBehaviour
             if (!l.valid) continue;
             if (!driveTorso && l.bone == HumanBodyBones.Spine) continue;
 
-            if (!TryGetDirection(l, out Vector3 dirLocal)) continue;
+            if (!TryGetDirection(l, out Vector3 dirLocal))
+            {
+                if (l.hasSmoothed) l.t.rotation = l.smoothedWorldRot;
+                continue;
+            }
 
             // Xoay từ hướng lúc nghỉ tới hướng mục tiêu (tính trong hệ toạ độ nhân vật)
             Quaternion delta = Quaternion.FromToRotation(l.restDirLocal, dirLocal);
             Quaternion targetWorld = transform.rotation * (delta * l.restRotLocalToRoot);
 
-            l.t.rotation = Quaternion.Slerp(l.t.rotation, targetWorld, t);
+            if (!l.hasSmoothed)
+            {
+                l.smoothedWorldRot = targetWorld;
+                l.hasSmoothed = true;
+            }
+            else
+            {
+                l.smoothedWorldRot = Quaternion.Slerp(l.smoothedWorldRot, targetWorld, t);
+            }
+            l.t.rotation = l.smoothedWorldRot;
         }
     }
 
@@ -171,9 +197,11 @@ public class PoseRetargeter : MonoBehaviour
         if (!GetPoint(L_SHOULDER, -1, out Vector3 ls)) return;
         if (!GetPoint(R_SHOULDER, -1, out Vector3 rs)) return;
 
-        Vector3 d = rs - ls; // mét, hệ camera: x phải, y xuống, z ~ chiều sâu
+        // MediaPipe world: +x sang phải ảnh, +y xuống, -z hướng về phía camera (phía trước người chơi).
+        // Unity (nhân vật quay mặt +Z): +X sang phải nhân vật, +Y lên, +Z ra trước => (-x, -y, -z).
+        Vector3 d = rs - ls;
         float x = (flipX ? d.x : -d.x);
-        float z = (flipZ ? -d.z : d.z);
+        float z = (flipZ ? d.z : -d.z);
         Vector3 rightWorld = new Vector3(x, 0f, z); // chỉ lấy mặt phẳng ngang (không nghiêng/roll)
         if (rightWorld.magnitude < minLimbLength) return;
         rightWorld.Normalize();
@@ -182,17 +210,23 @@ public class PoseRetargeter : MonoBehaviour
         if (forwardWorld.sqrMagnitude < 1e-6f) return;
         forwardWorld.Normalize();
 
-        // Hiệu chỉnh ở frame pose đầu tiên: coi tư thế lúc đó là "0 độ", khớp với hướng
-        // ban đầu (T-pose) của nhân vật - để không bắt người chơi phải đứng đúng 1 hướng cố định.
+        // Hiệu chỉnh bằng trung bình trong ~0,5 giây (thay vì 1 frame duy nhất dễ lệch)
         if (!_rootCalibrated)
         {
-            _restForwardWorld = forwardWorld;
-            _rootCalibrated = true;
+            if (_calForwardCount == 0) _calForwardStart = Time.time;
+            _calForwardSum += forwardWorld;
+            _calForwardCount++;
+            if (_calForwardCount >= 5 && Time.time - _calForwardStart >= 0.5f && _calForwardSum.sqrMagnitude > 1e-6f)
+            {
+                _restForwardWorld = _calForwardSum.normalized;
+                _rootCalibrated = true;
+            }
             return;
         }
 
-        // Xoay thêm đúng bằng phần CHÊNH LỆCH so với lúc hiệu chỉnh, tính từ hướng gốc của nhân vật.
-        Quaternion calibDelta = Quaternion.FromToRotation(_restForwardWorld, forwardWorld);
+        // Xoay thuần quanh trục Y (AngleAxis + SignedAngle) để không bao giờ bị lộn ngược khi quay ~180 độ
+        float yaw = Vector3.SignedAngle(_restForwardWorld, forwardWorld, Vector3.up);
+        Quaternion calibDelta = Quaternion.AngleAxis(yaw, Vector3.up);
         Quaternion targetRot = calibDelta * _restRootRotation;
 
         float tr = 1f - Mathf.Exp(-rootRotationSmoothing * Time.deltaTime);
@@ -208,13 +242,13 @@ public class PoseRetargeter : MonoBehaviour
         if (!GetPoint(l.kFrom, l.kFrom2, out Vector3 a)) return false;
         if (!GetPoint(l.kTo, l.kTo2, out Vector3 b)) return false;
 
-        Vector3 d = b - a;             // mét, gốc MediaPipe: x phải, y xuống, z ~ chiều sâu so với hông
+        Vector3 d = b - a;             // mét, gốc MediaPipe: x phải, y xuống, z âm = gần camera (phía trước)
         if (d.magnitude < minLimbLength) return false;
 
-        // MediaPipe world-landmark -> hệ toạ độ THẾ GIỚI cố định theo camera (nhìn về +Z, phải là +X, lên là +Y).
+        // MediaPipe world (hệ thuận tay phải) -> Unity (hệ thuận tay trái, nhìn về +Z): (-x, -y, -z).
         float x = (flipX ? d.x : -d.x);
         float y = (flipY ? d.y : -d.y);
-        float z = (flipZ ? -d.z : d.z);
+        float z = (flipZ ? d.z : -d.z);
         Vector3 dirWorld = new Vector3(x, y, z).normalized;
 
         // Quy đổi sang hệ toạ độ CỤC BỘ của nhân vật - tự động bù trừ khi toàn thân đã xoay

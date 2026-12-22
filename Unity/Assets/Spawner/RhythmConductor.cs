@@ -202,7 +202,9 @@ public class RhythmConductor : MonoBehaviour
         }
         _flash = Mathf.Max(0f, _flash - Time.unscaledDeltaTime * 4f);
 
-        if (!finished && _songTime > music.length)
+        if (!finished && _songTime > music.length &&
+            _obsIndex >= _map.obstacles.Length &&
+            (spawner == null || !spawner.HasUnjudgedObstacles))
         {
             finished = true;
             if (ScoreManager.Instance != null)

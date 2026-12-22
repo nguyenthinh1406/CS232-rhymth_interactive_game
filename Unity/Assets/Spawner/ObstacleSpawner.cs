@@ -69,6 +69,10 @@ public class ObstacleSpawner : MonoBehaviour
     [Tooltip("Độ cao (từ chân người chơi) của thanh chắn phải cúi")]
     public float crouchBarHeight = 1.5f;
 
+    [Header("Vạch chỉ dẫn trên sàn")]
+    [Tooltip("Hiện vạch chấm điểm tại Z, vạch tâm và 2 vạch ngưỡng né trái/phải (±dodgeThreshold) kèm con trỏ vị trí người chơi")]
+    public bool showFloorGuides = true;
+
     [Header("Prefab tuỳ chọn (để trống = dùng khối hộp placeholder)")]
     public PrefabEntry[] prefabs;
 
@@ -78,9 +82,52 @@ public class ObstacleSpawner : MonoBehaviour
     private float _timer;
     private bool _calibrated;
     private readonly Dictionary<ObstacleType, Material> _matCache = new Dictionary<ObstacleType, Material>();
+    private readonly List<Obstacle> _activeObstacles = new List<Obstacle>();
+    private GameObject _guidesRoot;
+    private Transform _playerMarker;
+    private Renderer _playerMarkerRenderer;
+    private MaterialPropertyBlock _markerMpb;
+    private readonly List<Material> _guideMats = new List<Material>();
+    private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+    private static readonly int ColorId = Shader.PropertyToID("_Color");
 
     // RhythmConductor chờ cờ này (nhân vật đã chạm đất, đã chốt mốc) rồi mới bắt đầu phát nhạc
     public bool IsCalibrated => _calibrated;
+
+    // Còn vật cản nào chưa chấm điểm hay không (RhythmConductor dùng để không kết thúc bài trước khi chấm vật cuối)
+    public bool HasUnjudgedObstacles
+    {
+        get
+        {
+            for (int i = _activeObstacles.Count - 1; i >= 0; i--)
+            {
+                var o = _activeObstacles[i];
+                if (o == null) { _activeObstacles.RemoveAt(i); continue; }
+                if (!o.IsJudged) return true;
+            }
+            return false;
+        }
+    }
+
+    // Chỉ vật cản CHƯA CHẤM có hitTime nhỏ nhất cùng loại mới được tiêu thụ sự kiện nhảy/đấm,
+    // tránh vật đứng sau "cướp" mất cú đấm/nhảy của vật đứng trước khi 2 vật cách nhau < cửa sổ chấm.
+    public bool IsEarliestUnjudged(Obstacle ob)
+    {
+        if (ob == null || ob.IsJudged) return false;
+        for (int i = _activeObstacles.Count - 1; i >= 0; i--)
+        {
+            var other = _activeObstacles[i];
+            if (other == null) { _activeObstacles.RemoveAt(i); continue; }
+            if (other == ob || other.IsJudged || other.type != ob.type) continue;
+            if (other.HitTime < ob.HitTime - 1e-4f) return false;
+        }
+        return true;
+    }
+
+    public void UnregisterObstacle(Obstacle ob)
+    {
+        _activeObstacles.Remove(ob);
+    }
 
     void Start()
     {
@@ -93,7 +140,7 @@ public class ObstacleSpawner : MonoBehaviour
 
         // Độ trễ đã hiệu chỉnh ở lần chạy trước (LatencyCalibrator lưu vào PlayerPrefs)
         if (PlayerPrefs.HasKey(LatencyCalibrator.PrefKey))
-            judgeLatency = Mathf.Clamp(PlayerPrefs.GetFloat(LatencyCalibrator.PrefKey), 0f, 0.6f);
+            judgeLatency = Mathf.Clamp(PlayerPrefs.GetFloat(LatencyCalibrator.PrefKey), 0f, 0.75f);
 
         CaptureOrigin(); // tạm thời; sẽ chốt lại chính xác khi nhân vật chạm đất lần đầu
         _timer = -firstSpawnDelay;
@@ -101,8 +148,10 @@ public class ObstacleSpawner : MonoBehaviour
 
     void CaptureOrigin()
     {
-        _centerX = player.transform.position.x;
-        _judgeZ = player.transform.position.z;
+        // Luôn lấy X/Z từ gốc của PlayerActionController để khớp tuyệt đối ngay cả khi nhân vật dịch chuyển trước lúc chạm đất
+        Vector3 origin = player.Origin;
+        _centerX = origin.x;
+        _judgeZ = origin.z;
         _floorY = player.transform.position.y;
     }
 
@@ -114,7 +163,10 @@ public class ObstacleSpawner : MonoBehaviour
             if (!player.IsGrounded) return;
             CaptureOrigin();
             _calibrated = true;
+            if (showFloorGuides) BuildFloorGuides();
         }
+
+        if (_playerMarker != null) UpdatePlayerMarker();
 
         if (!autoSpawn) return;
 
@@ -157,6 +209,7 @@ public class ObstacleSpawner : MonoBehaviour
         var ob = go.GetComponent<Obstacle>();
         if (ob == null) ob = go.AddComponent<Obstacle>();
         ob.Init(type, this, player, conductor, hitTime, _judgeZ, _centerX, sp);
+        _activeObstacles.Add(ob);
         return ob;
     }
 
@@ -236,11 +289,77 @@ public class ObstacleSpawner : MonoBehaviour
         return m;
     }
 
+    // ---------- Vạch chỉ dẫn trên sàn ----------
+    void BuildFloorGuides()
+    {
+        if (_guidesRoot != null) Destroy(_guidesRoot);
+        _guidesRoot = new GameObject("FloorGuides");
+        float y = _floorY + 0.015f;
+
+        // Vạch ngang tại mặt phẳng chấm điểm Z
+        MakeGuideBar("JudgeLine", new Vector3(_centerX, y, _judgeZ),
+                     new Vector3(obstacleWidth + 1f, 0.02f, 0.08f), new Color(0.65f, 0.95f, 1f));
+        // Vạch tâm dọc
+        MakeGuideBar("CenterLine", new Vector3(_centerX, y, _judgeZ),
+                     new Vector3(0.04f, 0.02f, 1.4f), new Color(0.9f, 0.9f, 0.9f));
+        // 2 vạch ngưỡng né trái/phải (±dodgeThreshold), màu khớp với vật cản DodgeLeft (cam) / DodgeRight (tím)
+        float leftSign = invertLeftRight ? 1f : -1f;
+        MakeGuideBar("DodgeLeftLine", new Vector3(_centerX + leftSign * dodgeThreshold, y, _judgeZ),
+                     new Vector3(0.07f, 0.02f, 1.6f), new Color(1f, 0.55f, 0.1f));
+        MakeGuideBar("DodgeRightLine", new Vector3(_centerX - leftSign * dodgeThreshold, y, _judgeZ),
+                     new Vector3(0.07f, 0.02f, 1.6f), new Color(0.9f, 0.3f, 1f));
+
+        // Con trỏ di chuyển theo X hiện tại của nhân vật trên vạch chấm
+        var marker = MakeGuideBar("PlayerMarker", new Vector3(_centerX, y + 0.015f, _judgeZ),
+                                  new Vector3(0.22f, 0.03f, 0.22f), Color.white);
+        _playerMarker = marker.transform;
+        _playerMarkerRenderer = marker.GetComponent<Renderer>();
+        _markerMpb = new MaterialPropertyBlock();
+    }
+
+    GameObject MakeGuideBar(string barName, Vector3 pos, Vector3 scale, Color color)
+    {
+        var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        go.name = barName;
+        go.transform.SetParent(_guidesRoot.transform, false);
+        go.transform.position = pos;
+        go.transform.localScale = scale;
+        var col = go.GetComponent<Collider>();
+        if (col != null) Destroy(col);
+
+        var r = go.GetComponent<Renderer>();
+        Shader sh = Shader.Find("Universal Render Pipeline/Lit");
+        if (sh == null) sh = Shader.Find("Standard");
+        Material m = (sh != null) ? new Material(sh) : new Material(r.sharedMaterial);
+        m.color = color;
+        _guideMats.Add(m);
+        r.sharedMaterial = m;
+        return go;
+    }
+
+    void UpdatePlayerMarker()
+    {
+        float px = player.transform.position.x;
+        _playerMarker.position = new Vector3(px, _floorY + 0.03f, _judgeZ);
+        if (_playerMarkerRenderer == null) return;
+        float absOff = Mathf.Abs(px - _centerX);
+        Color c = absOff >= dodgeThreshold + 0.2f ? new Color(0.3f, 0.9f, 1f) :
+                  absOff >= dodgeThreshold        ? new Color(0.25f, 1f, 0.35f) : Color.white;
+        _playerMarkerRenderer.GetPropertyBlock(_markerMpb);
+        _markerMpb.SetColor(BaseColorId, c);
+        _markerMpb.SetColor(ColorId, c);
+        _playerMarkerRenderer.SetPropertyBlock(_markerMpb);
+    }
+
     void OnDestroy()
     {
         foreach (var kv in _matCache)
             if (kv.Value != null) Destroy(kv.Value);
         _matCache.Clear();
+        foreach (var m in _guideMats)
+            if (m != null) Destroy(m);
+        _guideMats.Clear();
+        if (_guidesRoot != null) Destroy(_guidesRoot);
     }
 
     // ---------- Test thủ công: chuột phải vào component trong Inspector (lúc đang Play) ----------

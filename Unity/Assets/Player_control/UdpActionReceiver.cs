@@ -22,6 +22,7 @@ public struct ActionPacket
     public float pos_z;       // khoảng cách tương đối tới camera (lớn = xa); chỉ dùng hiệu so với mốc căn
     public bool crouch;       // trạng thái liên tục: đang cúi hay không
     public string[] events;   // sự kiện rời rạc trong frame này: "jump" | "punch" | "kick" (thường rỗng)
+    [NonSerialized] public float packetAge; // giây từ lúc chụp ảnh (ts) tới lúc Unity xử lý gói tin (bù trễ động)
 }
 
 public class UdpActionReceiver : MonoBehaviour
@@ -32,10 +33,13 @@ public class UdpActionReceiver : MonoBehaviour
     [Header("Trạng thái (chỉ đọc)")]
     public double lastPacketTime;
     public bool hasPose;
+    public float PipelineLatencyMs { get; private set; } // độ trễ trung bình (ms) từ lúc chụp ảnh -> MediaPipe -> UDP -> Unity
 
     // Số giây (thời gian thực) kể từ gói tin gần nhất - ActionServerLauncher dùng để biết camera đã chạy chưa
     public float SecondsSinceLastPacket { get { return Time.realtimeSinceStartup - _lastReceiveRealtime; } }
     private float _lastReceiveRealtime = -999f;
+    private bool _hasLatencySample;
+    private static readonly long UnixEpochTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
 
     // Sự kiện: PoseRetargeter đăng ký nghe khi có gói tin mới
     public event Action<ActionPacket> OnActionReceived;
@@ -44,8 +48,16 @@ public class UdpActionReceiver : MonoBehaviour
     private Thread _receiveThread;
     private volatile bool _running;
 
+    private struct QueuedPacket
+    {
+        public ActionPacket Packet;
+        public long EnqueueTicksUtc;
+    }
+
     // Hàng đợi thread-safe để chuyển dữ liệu từ thread nền -> main thread
-    private readonly ConcurrentQueue<ActionPacket> _queue = new ConcurrentQueue<ActionPacket>();
+    private readonly ConcurrentQueue<QueuedPacket> _queue = new ConcurrentQueue<QueuedPacket>();
+    private const int MaxQueueSize = 8;
+    private const double StaleEventAgeSeconds = 0.35;
 
     void Start()
     {
@@ -82,11 +94,11 @@ public class UdpActionReceiver : MonoBehaviour
                 byte[] data = _udpClient.Receive(ref endpoint);
                 string json = System.Text.Encoding.UTF8.GetString(data);
                 ActionPacket packet = JsonUtility.FromJson<ActionPacket>(json);
-                _queue.Enqueue(packet);
+                _queue.Enqueue(new QueuedPacket { Packet = packet, EnqueueTicksUtc = DateTime.UtcNow.Ticks });
 
-                // Main thread bị đứng (breakpoint, load nặng) thì hàng đợi phình mãi và sau đó phát lại cả đống
-                // gói cũ -> nhân vật "chạy bù" giật cục. Chỉ giữ ~4 giây gần nhất.
-                while (_queue.Count > 256) _queue.TryDequeue(out _);
+                // Main thread bị khựng (load nhạc, GC...) thì chỉ giữ tối đa MaxQueueSize gói mới nhất (~0,25 s)
+                // để không phát lại hàng loạt sự kiện cũ với Time.time hiện tại.
+                while (_queue.Count > MaxQueueSize) _queue.TryDequeue(out _);
             }
             catch (SocketException)
             {
@@ -103,8 +115,34 @@ public class UdpActionReceiver : MonoBehaviour
     void Update()
     {
         // Xử lý tất cả gói tin đã nhận được kể từ frame trước, trên main thread
-        while (_queue.TryDequeue(out ActionPacket packet))
+        long nowTicks = DateTime.UtcNow.Ticks;
+        double nowUnix = (nowTicks - UnixEpochTicks) / (double)TimeSpan.TicksPerSecond;
+        while (_queue.TryDequeue(out QueuedPacket item))
         {
+            ActionPacket packet = item.Packet;
+            double queueAge = Math.Max(0.0, (nowTicks - item.EnqueueTicksUtc) / (double)TimeSpan.TicksPerSecond);
+            double totalAge = queueAge;
+
+            // Dùng trường ts (thời điểm chụp ảnh từ Python) để đo chính xác độ trễ xử lý thực của từng frame
+            if (packet.ts > 1e9)
+            {
+                double wallAge = nowUnix - packet.ts;
+                // Chỉ dùng nếu hợp lệ trong [0, 1s] (cùng máy, không lệch đồng hồ hệ thống)
+                if (wallAge >= 0.0 && wallAge <= 1.0)
+                {
+                    totalAge = Math.Max(wallAge, queueAge);
+                    float ms = (float)(totalAge * 1000.0);
+                    PipelineLatencyMs = _hasLatencySample ? Mathf.Lerp(PipelineLatencyMs, ms, 0.15f) : ms;
+                    _hasLatencySample = true;
+                }
+            }
+
+            packet.packetAge = Mathf.Clamp((float)totalAge, 0f, 0.5f);
+
+            // Gói quá cũ (> 0,35 s do suy luận chậm / main thread đứng) -> bỏ sự kiện rời rạc cũ, chỉ giữ tư thế mới nhất
+            if (totalAge > StaleEventAgeSeconds && packet.events != null && packet.events.Length > 0)
+                packet.events = Array.Empty<string>();
+
             lastPacketTime = packet.ts;
             _lastReceiveRealtime = Time.realtimeSinceStartup;
             hasPose = packet.kpts != null && packet.kpts.Length > 0;

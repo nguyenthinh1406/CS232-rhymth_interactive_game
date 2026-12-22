@@ -5,12 +5,17 @@ venv/
 venv_mediapipe/
 .env
 
-# PyInstaller (build_tools.bat)
+# PyInstaller & Unity test builds
 build/
+build_*/
 dist/
 
 # Bản sao lưu trước khi tối ưu
 _backup_before_optimize/
+
+# Kho nhạc cục bộ (giữ thư mục rỗng bằng .gitkeep, không push file nhạc/beatmap cục bộ lên git)
+Unity/Songs/*
+!Unity/Songs/.gitkeep
 
 # VS Code
 .vscode/

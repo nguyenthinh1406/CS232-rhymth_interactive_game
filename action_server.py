@@ -41,6 +41,13 @@ import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
+# Ép UTF-8 cho stdout/stderr trên Windows (tránh lỗi in tiếng Việt khi chạy trực tiếp hoặc qua pipe)
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
 MODEL_URLS = {
     "lite": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
     "full": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task",
@@ -62,6 +69,7 @@ RETARGET_ORDER = [
 ]
 
 ASSUMED_SHOULDER_WIDTH_M = 0.40  # bề rộng vai trung bình 1 người trưởng thành, dùng để quy đổi mét
+ASSUMED_FOCAL_NORM = 0.85        # tiêu cự chuẩn hoá fx/W cho webcam phổ thông (~60° HFOV: 1/(2*tan(30°)) ≈ 0.866)
 POSE_LOST_RESET_S = 0.3          # mất người quá lâu thì reset bộ theo dõi (tránh nhảy vọt khi bắt lại)
 
 
@@ -100,8 +108,21 @@ def ensure_model(variant):
     path = os.path.join(target_dir, name)
     stage(f"Tải mô hình MediaPipe Pose ({variant}) lần đầu...")
     tmp = path + ".part"  # tải ra file tạm rồi đổi tên: ngắt giữa chừng không để lại model hỏng
-    urllib.request.urlretrieve(MODEL_URLS[variant], tmp)
-    os.replace(tmp, path)
+    try:
+        with urllib.request.urlopen(MODEL_URLS[variant], timeout=30) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
     print("Tải xong.", flush=True)
     return path
 
@@ -111,6 +132,9 @@ class OneEuroFilter:
 
     def __init__(self, mincutoff=1.0, beta=0.4, dcutoff=1.0):
         self.mincutoff, self.beta, self.dcutoff = mincutoff, beta, dcutoff
+        self.reset()
+
+    def reset(self):
         self.x_prev, self.dx_prev, self.t_prev = None, 0.0, None
 
     @staticmethod
@@ -159,7 +183,7 @@ class FrameGrabber(threading.Thread):
                 time.sleep(0.01)
                 continue
             failures = 0
-            t = time.time()
+            t = time.monotonic()
             with self._cond:
                 self._frame, self._t, self._seq = frame, t, self._seq + 1
                 self._cond.notify_all()
@@ -202,9 +226,9 @@ class MotionTracker:
     @staticmethod
     def absolute(center_x_norm, shoulder_width_norm):
         """Vị trí tuyệt đối ước lượng (mét) so với trục camera: x ngang (dương = bên phải ảnh),
-        z = khoảng cách tương đối tới camera (lớn = xa; chỉ có ý nghĩa khi lấy HIỆU so với một mốc)."""
+        z = khoảng cách tới camera (lớn = xa; có nhân tiêu cự chuẩn hoá để đúng thang mét)."""
         w = max(shoulder_width_norm, 0.05)
-        return (center_x_norm - 0.5) * ASSUMED_SHOULDER_WIDTH_M / w, ASSUMED_SHOULDER_WIDTH_M / w
+        return (center_x_norm - 0.5) * ASSUMED_SHOULDER_WIDTH_M / w, ASSUMED_FOCAL_NORM * ASSUMED_SHOULDER_WIDTH_M / w
 
     def update(self, center_x_norm, shoulder_width_norm):
         shoulder_width_norm = max(shoulder_width_norm, 0.05)
@@ -215,7 +239,7 @@ class MotionTracker:
             dx_m = (center_x_norm - self.prev_center_x) * scale_x
             inv_now = 1.0 / shoulder_width_norm
             inv_prev = 1.0 / max(self.prev_width, 0.05)
-            dz_m = -ASSUMED_SHOULDER_WIDTH_M * (inv_now - inv_prev)
+            dz_m = -ASSUMED_FOCAL_NORM * ASSUMED_SHOULDER_WIDTH_M * (inv_now - inv_prev)
 
         self.prev_center_x = center_x_norm
         self.prev_width = shoulder_width_norm
@@ -261,11 +285,19 @@ class EventClassifier:
         self.reset()
 
     def reset(self):
-        self.last_time = {"jump": 0.0, "punch": 0.0, "kick": 0.0}
+        self.last_time = {"jump": -999.0, "punch": -999.0, "kick": -999.0}
         self._hip_hist = deque()          # (thời_điểm, y_hông_ảnh)
         self._crouching = False
         self._last_crouch_t = -999.0
         self._armed = {"L_punch": True, "R_punch": True, "L_kick": True, "R_kick": True}
+        # Mốc vai & thân khi đứng thẳng (toạ độ ảnh) dùng dự phòng nhận diện cúi khi đầu gối khuất khỏi webcam
+        self._stand_shoulder_y = None
+        self._stand_torso_img = None
+        # Bộ lọc nhanh cho các chỉ số hình học: triệt nhiễu 1 frame (nhất là trục Z) nhưng gần như không trễ
+        self._crouch_f = OneEuroFilter(mincutoff=2.5, beta=3.0)
+        self._shoulder_drop_f = OneEuroFilter(mincutoff=2.5, beta=3.0)
+        self._punch_f = {"L": OneEuroFilter(mincutoff=2.5, beta=3.0), "R": OneEuroFilter(mincutoff=2.5, beta=3.0)}
+        self._kick_f = {"L": OneEuroFilter(mincutoff=2.5, beta=3.0), "R": OneEuroFilter(mincutoff=2.5, beta=3.0)}
 
     @staticmethod
     def _dist(a, b):
@@ -275,6 +307,7 @@ class EventClassifier:
         events = []
         P = lambda i: (world_lm[i].x, world_lm[i].y, world_lm[i].z)
         V = lambda i: world_lm[i].visibility
+        IV = lambda i: getattr(img_lm[i], "visibility", 1.0)
         mid = lambda a, b: tuple((p + q) / 2 for p, q in zip(a, b))
 
         shoulder_c = mid(P(L_SHOULDER), P(R_SHOULDER))
@@ -283,13 +316,40 @@ class EventClassifier:
 
         # ---- CROUCH: trạng thái liên tục (có trễ hysteresis để không nhấp nháy) ----
         crouch_ratio = None
+        sh_img_vis = min(IV(L_SHOULDER), IV(R_SHOULDER)) > 0.5
+        hip_img_vis = min(IV(L_HIP), IV(R_HIP)) > 0.5
+        sh_img_y = (img_lm[L_SHOULDER].y + img_lm[R_SHOULDER].y) / 2
+        hip_img_y = (img_lm[L_HIP].y + img_lm[R_HIP].y) / 2
+        torso_img_cur = max(abs(hip_img_y - sh_img_y), 1e-3)
+
         if min(V(L_HIP), V(R_HIP), V(L_KNEE), V(R_KNEE)) > 0.5:
             knee_c = mid(P(L_KNEE), P(R_KNEE))
-            crouch_ratio = (knee_c[1] - hip_c[1]) / torso_len   # đứng ~0.8, gập gối sâu -> về ~0
+            raw_crouch = (knee_c[1] - hip_c[1]) / torso_len   # đứng ~0.8, gập gối sâu -> về ~0
+            crouch_ratio = self._crouch_f(raw_crouch, now)
             if self._crouching:
                 self._crouching = crouch_ratio < self.crouch_exit
             else:
                 self._crouching = crouch_ratio < self.crouch_enter
+            # Học dần mốc vai khi đứng thẳng để dự phòng khi đầu gối khuất khỏi khung hình
+            if not self._crouching and crouch_ratio > 0.72 and sh_img_vis and hip_img_vis:
+                if self._stand_shoulder_y is None:
+                    self._stand_shoulder_y = sh_img_y
+                    self._stand_torso_img = torso_img_cur
+                else:
+                    self._stand_shoulder_y = 0.95 * self._stand_shoulder_y + 0.05 * sh_img_y
+                    self._stand_torso_img = 0.95 * self._stand_torso_img + 0.05 * torso_img_cur
+        elif sh_img_vis and self._stand_shoulder_y is not None and self._stand_torso_img is not None:
+            # Dự phòng khi không thấy rõ đầu gối: đo độ hạ vai theo đơn vị thân người (có trễ hysteresis)
+            raw_drop = (sh_img_y - self._stand_shoulder_y) / max(self._stand_torso_img, 1e-3)
+            drop = self._shoulder_drop_f(raw_drop, now)
+            if self._crouching:
+                self._crouching = drop > 0.30
+            else:
+                self._crouching = drop > 0.45
+        elif (self._crouching and min(V(L_HIP), V(R_HIP)) > 0.5
+              and (img_lm[L_KNEE].y > 0.88 or img_lm[R_KNEE].y > 0.88)):
+            # Chưa có mốc vai mà đang cúi sâu khiến đầu gối tụt sát mép dưới khung hình -> giữ trạng thái cúi
+            pass
         else:
             self._crouching = False
         if self._crouching:
@@ -301,46 +361,54 @@ class EventClassifier:
             if V(wrist) <= 0.5 or V(shoulder) <= 0.5:
                 continue
             w, s = P(wrist), P(shoulder)
-            fwd = (s[2] - w[2]) / torso_len
+            fwd = self._punch_f[tag]((s[2] - w[2]) / torso_len, now)
             level = abs(w[1] - s[1]) / torso_len
             punch_fwd[tag] = fwd
             key = f"{tag}_punch"
             if fwd < self.punch_rearm:
                 self._armed[key] = True
-            elif (self._armed[key] and fwd > self.punch_forward and level < self.punch_height
-                  and (now - self.last_time["punch"]) > self.cooldown):
+            elif self._armed[key] and fwd > self.punch_forward and level < self.punch_height:
+                # Luôn hạ cờ armed khi đã vươn tay (kể cả lúc đang cooldown) để tay kia không tự nổ đấm ảo sau 0,35s
                 self._armed[key] = False
-                self.last_time["punch"] = now
-                events.append("punch")
+                if (now - self.last_time["punch"]) > self.cooldown:
+                    self.last_time["punch"] = now
+                    events.append("punch")
 
         # ---- KICK: một mắt cá nhấc cao hơn mắt cá còn lại ----
         kick_lift = None
         if V(L_ANKLE) > 0.5 and V(R_ANKLE) > 0.5:
             ly, ry = P(L_ANKLE)[1], P(R_ANKLE)[1]
-            for tag, lift in (("L", (ry - ly) / torso_len), ("R", (ly - ry) / torso_len)):
+            for tag, raw_lift in (("L", (ry - ly) / torso_len), ("R", (ly - ry) / torso_len)):
+                lift = self._kick_f[tag](raw_lift, now)
                 kick_lift = lift if kick_lift is None else max(kick_lift, lift)
                 key = f"{tag}_kick"
                 if lift < self.kick_rearm:
                     self._armed[key] = True
-                elif (self._armed[key] and lift > self.kick_lift
-                      and (now - self.last_time["kick"]) > self.cooldown):
+                elif self._armed[key] and lift > self.kick_lift:
                     self._armed[key] = False
-                    self.last_time["kick"] = now
-                    events.append("kick")
+                    if (now - self.last_time["kick"]) > self.cooldown:
+                        self.last_time["kick"] = now
+                        events.append("kick")
 
         # ---- JUMP: hông (toạ độ ẢNH) dịch lên nhanh, tính theo THỜI GIAN (đơn vị: thân/giây) ----
-        hip_y = (img_lm[L_HIP].y + img_lm[R_HIP].y) / 2
-        torso_img = max(abs(hip_y - (img_lm[L_SHOULDER].y + img_lm[R_SHOULDER].y) / 2), 1e-3)
-        self._hip_hist.append((now, hip_y))
-        while self._hip_hist and now - self._hip_hist[0][0] > self.jump_window:
-            self._hip_hist.popleft()
-
         jump_speed = 0.0
-        if len(self._hip_hist) >= 3:
-            t0, y0 = self._hip_hist[0]
-            dt = now - t0
-            if dt >= 0.1:
-                jump_speed = (y0 - hip_y) / torso_img / dt
+        if min(IV(L_HIP), IV(R_HIP), IV(L_SHOULDER), IV(R_SHOULDER)) > 0.5:
+            hip_y = (img_lm[L_HIP].y + img_lm[R_HIP].y) / 2
+            torso_img = max(abs(hip_y - (img_lm[L_SHOULDER].y + img_lm[R_SHOULDER].y) / 2), 1e-3)
+            self._hip_hist.append((now, hip_y))
+            while self._hip_hist and now - self._hip_hist[0][0] > self.jump_window:
+                self._hip_hist.popleft()
+
+            if len(self._hip_hist) >= 3:
+                # Lấy vận tốc đi lên lớn nhất so với mọi mốc trước đó >= 80ms trong cửa sổ -> bắt tốt cả khi chùng gối lấy đà
+                for t0, y0 in self._hip_hist:
+                    dt = now - t0
+                    if dt >= 0.08:
+                        v = (y0 - hip_y) / torso_img / dt
+                        if v > jump_speed:
+                            jump_speed = v
+        else:
+            self._hip_hist.clear()
         # Đứng dậy sau khi cúi cũng làm hông đi lên nhanh -> không tính là nhảy
         recently_crouched = (now - self._last_crouch_t) < 0.5
         if (jump_speed > self.jump_speed and not recently_crouched
@@ -434,15 +502,15 @@ def main():
     grabber = FrameGrabber(cap)
     grabber.start()
 
-    start_time = time.time()
+    start_time = time.monotonic()
     print(f"Đang gửi dữ liệu tới {args.host}:{args.port} (model={args.variant}, Ctrl+C để dừng)", flush=True)
     stage("Đang chờ hình đầu tiên từ camera")
     ready_sent = False
     exit_code = 0
 
     last_seq, last_ts_ms = -1, -1
-    last_pose_t = 0.0
-    stat_t0, stat_n, stat_infer = time.time(), 0, 0.0
+    last_pose_t = -999.0
+    stat_t0, stat_n, stat_infer = time.monotonic(), 0, 0.0
 
     try:
         while not stop_evt.is_set():
@@ -459,9 +527,9 @@ def main():
             # MediaPipe yêu cầu timestamp TĂNG NGHIÊM NGẶT, nếu 2 frame rơi vào cùng 1 ms sẽ báo lỗi
             ts_ms = max(int((now - start_time) * 1000), last_ts_ms + 1)
             last_ts_ms = ts_ms
-            t_inf = time.time()
+            t_inf = time.monotonic()
             result = landmarker.detect_for_video(mp_image, ts_ms)
-            stat_infer += time.time() - t_inf
+            stat_infer += time.monotonic() - t_inf
             stat_n += 1
             if not ready_sent:
                 print("[READY]", flush=True)
@@ -475,7 +543,11 @@ def main():
 
             if result.pose_world_landmarks and result.pose_landmarks:
                 if now - last_pose_t > POSE_LOST_RESET_S:
-                    # Vừa bắt lại người sau khi mất dấu: bỏ trạng thái cũ để không sinh dịch chuyển/sự kiện giả
+                    # Vừa bắt lại người sau khi mất dấu: reset cả bộ lọc lẫn tracker/events để không nhảy vọt giả
+                    for f in retarget_filters:
+                        f.reset()
+                    center_x_filter.reset()
+                    width_filter.reset()
                     tracker.reset()
                     events_clf.reset()
                 last_pose_t = now
@@ -491,7 +563,10 @@ def main():
                     kpts_flat.extend([round(fx, 4), round(fy, 4), round(fz, 4), round(float(lm.visibility), 3)])
 
                 center_x_raw = (img_lm[L_SHOULDER].x + img_lm[R_SHOULDER].x) / 2
-                width_raw = abs(img_lm[R_SHOULDER].x - img_lm[L_SHOULDER].x)
+                width_raw = math.hypot(
+                    img_lm[R_SHOULDER].x - img_lm[L_SHOULDER].x,
+                    img_lm[R_SHOULDER].y - img_lm[L_SHOULDER].y,
+                )
                 center_x = center_x_filter(center_x_raw, now)
                 width = width_filter(width_raw, now)
                 move_dx, move_dz = tracker.update(center_x, width)
@@ -499,9 +574,11 @@ def main():
 
                 events, crouch = events_clf.update(img_lm, world_lm, now)
 
+            # Gửi mốc thời gian thực (epoch) gần nhất với lúc chụp ảnh từ webcam
+            pkt_ts = time.time() - max(0.0, time.monotonic() - now)
             payload = json.dumps(
                 {
-                    "ts": time.time(),
+                    "ts": pkt_ts,
                     "kpts": kpts_flat,
                     "move_dx": round(move_dx, 5),
                     "move_dz": round(move_dz, 5),
@@ -518,10 +595,11 @@ def main():
                 # Windows có thể báo lỗi (WinError 10054...) khi Unity chưa mở cổng / vừa tắt Play -> bỏ qua, gửi tiếp frame sau
                 pass
 
-            if time.time() - stat_t0 >= 5.0:
-                dur = time.time() - stat_t0
+            t_now = time.monotonic()
+            if t_now - stat_t0 >= 5.0:
+                dur = t_now - stat_t0
                 print(f"[stat] {stat_n / dur:.1f} FPS xử lý, suy luận trung bình {1000 * stat_infer / max(stat_n, 1):.1f} ms", flush=True)
-                stat_t0, stat_n, stat_infer = time.time(), 0, 0.0
+                stat_t0, stat_n, stat_infer = t_now, 0, 0.0
 
             if args.show:
                 annotated = frame.copy()

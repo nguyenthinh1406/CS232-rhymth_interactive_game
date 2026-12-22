@@ -33,6 +33,8 @@ public class Obstacle : MonoBehaviour
     private float _centerX;               // X chính giữa (vị trí xuất phát của người chơi)
 
     private bool _judged;
+    public float HitTime => _hitTime;
+    public bool IsJudged => _judged;
     private float _idealReal;             // T* quy ra đồng hồ Time.time (đồng hồ ghi thời điểm sự kiện của người chơi)
     private Renderer[] _renderers;
     private MaterialPropertyBlock _mpb;
@@ -75,19 +77,22 @@ public class Obstacle : MonoBehaviour
             {
                 case ObstacleType.Jump:      UpdateJump(toIdeal); break;
                 case ObstacleType.PunchWall: UpdatePunchWall(toIdeal); break;
-                default: if (toIdeal <= 0f) JudgeState(); break;
+                // Trạng thái (Cúi / Né) đọc trực tiếp trên Unity (đã trễ 1 khoảng PipelineLatencySeconds so với lúc chụp webcam),
+                // nên cộng thêm PipelineLatencySeconds để thời điểm chấm khớp tuyệt đối với Jump/PunchWall đã trừ packetAge.
+                default: if (toIdeal + _player.PipelineLatencySeconds <= 0f) JudgeState(); break;
             }
         }
 
-        // Dọn dẹp khi đã trôi qua sau lưng người chơi
-        if (transform.position.z < _judgeZ - 6f) Destroy(gameObject);
+        // Chỉ dọn dẹp SAU KHI đã chấm điểm và trôi qua sau lưng người chơi (tránh xoá mất vật trước lúc chấm MISS khi tốc độ/độ trễ cao)
+        if (_judged && transform.position.z < _judgeZ - 6f) Destroy(gameObject);
     }
 
     // ---------- Nhảy: theo thời điểm cú nhảy ----------
     void UpdateJump(float toIdeal)
     {
         float tj = _player.LastJumpTime;
-        if (tj > _player.ConsumedJumpTime &&
+        if (_s.IsEarliestUnjudged(this) &&
+            tj > _player.ConsumedJumpTime &&
             tj >= _idealReal - _s.jumpWindow && tj <= _idealReal + _s.lateWindow)
         {
             _player.ConsumedJumpTime = tj;
@@ -98,8 +103,12 @@ public class Obstacle : MonoBehaviour
 
         if (toIdeal <= -_s.lateWindow)
         {
-            // Nhảy sớm hơn cửa sổ nhưng vẫn đang trên không -> vẫn qua được
-            if (!_player.IsGrounded) Finish(HitGrade.Good, float.NaN, "nhảy quá sớm");
+            // Nhảy sớm hơn cửa sổ nhưng vẫn đang trên không (và cú nhảy đó chưa bị vật trước dùng) -> vẫn qua được
+            if (!_player.IsGrounded && tj > _player.ConsumedJumpTime)
+            {
+                _player.ConsumedJumpTime = tj;
+                Finish(HitGrade.Good, float.NaN, "nhảy quá sớm");
+            }
             else Finish(HitGrade.Miss, float.NaN, "không thấy nhảy");
         }
     }
@@ -110,7 +119,8 @@ public class Obstacle : MonoBehaviour
         // Cửa sổ sớm = thời gian tường đi hết tầm đấm (theo TỐC ĐỘ GỐC để công bằng) + punchLead
         float early = _s.punchReach / Mathf.Max(_s.speed, 0.01f) + _s.punchLead;
         float tp = _player.LastPunchTime;
-        if (tp > _player.ConsumedPunchTime &&
+        if (_s.IsEarliestUnjudged(this) &&
+            tp > _player.ConsumedPunchTime &&
             tp >= _idealReal - early && tp <= _idealReal + _s.lateWindow)
         {
             _player.ConsumedPunchTime = tp;
@@ -193,5 +203,10 @@ public class Obstacle : MonoBehaviour
             _mpb.SetColor(ColorId, c);
             r.SetPropertyBlock(_mpb);
         }
+    }
+
+    void OnDestroy()
+    {
+        if (_s != null) _s.UnregisterObstacle(this);
     }
 }
